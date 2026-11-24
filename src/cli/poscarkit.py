@@ -44,6 +44,7 @@ COMMANDS:
   merge         Merge two POSCAR files
   separate      Separate a POSCAR file by groups
   import-to-model  Import SOFs from CSV/XLSX and run modeling
+  sof-infer     Infer sublattice occupancies from POSCAR/CONTCAR and a site template
   surface       Generate surface slabs from bulk POSCAR
   thermo        Calculate Sconf and DeltaG from SOF data + TDB
 
@@ -60,6 +61,7 @@ EXAMPLES:
   poscarkit surface POSCAR.vasp --miller 1 1 1 --layers 3 --name my_slab
   poscarkit import-to-model --csv tc_exps.csv --phase fcc -t 473 873 1273
   poscarkit import-to-model --csv pandat-data.csv --phase fcc -t 873 -o print
+  poscarkit sof-infer --input CONTCAR --template site-template.json --target target-sof.json
   poscarkit thermo --data sof_data.xlsx --tdb database.TDB --outdir output/
 """
     )
@@ -367,6 +369,53 @@ def cmd_surface(args: argparse.Namespace) -> int:
         return 0
     except ValueError as e:
         logging.error(str(e))
+        return 1
+
+
+def cmd_sof_infer(args: argparse.Namespace) -> int:
+    import json
+
+    from src.modeling.site_geometry import SiteTemplate
+    from src.modeling.sof_infer import infer_sof, read_poscar_struct
+
+    input_path = Path(args.input)
+    template_path = Path(args.template)
+    output_path = Path(args.out) if args.out else input_path.with_name(input_path.name + ".sof-inference.json")
+    try:
+        protected_inputs = [input_path, template_path]
+        if args.target:
+            protected_inputs.append(Path(args.target))
+        if any(output_path.resolve() == path.resolve() for path in protected_inputs):
+            raise ValueError("--out must not overwrite the structure, template, or target input file")
+        template = SiteTemplate.read_json(template_path)
+        target = None
+        if args.target:
+            with Path(args.target).open(encoding="utf-8") as stream:
+                target = json.load(stream)
+            if not isinstance(target, dict):
+                raise ValueError("target JSON root must be an object keyed by group")
+        struct = read_poscar_struct(input_path)
+        report = infer_sof(
+            struct,
+            template,
+            target=target,
+            distance_tolerance=args.distance_tolerance,
+            cell_tolerance=args.cell_tolerance,
+            ambiguity_tolerance=args.ambiguity_tolerance,
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"SOF inference status: {report['status']}")
+        print(f"Report saved: {output_path}")
+        if report["status"] == "ok":
+            for group, values in report["groups"].items():
+                print(f"{group}: {values['counts']}  fractions={values['fractions']}")
+            return 0
+        for warning in report["warnings"]:
+            print(f"Diagnostic: {warning}")
+        return 2
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        logging.error(str(exc))
         return 1
 
 
@@ -881,6 +930,21 @@ def main() -> int:
         help="Output directory (default: output)",
     )
     parser_thermo.set_defaults(func=cmd_thermo)
+
+    parser_infer = subparsers.add_parser(
+        "sof-infer", help="Infer sublattice occupancies from POSCAR/CONTCAR and a site template"
+    )
+    parser_infer.add_argument("--input", required=True, help="POSCAR or CONTCAR path")
+    parser_infer.add_argument("--template", required=True, help="Site template JSON")
+    parser_infer.add_argument("--target", help="Optional group-to-element SOF JSON")
+    parser_infer.add_argument("--out", help="Output report JSON (default: <input>.sof-inference.json)")
+    parser_infer.add_argument("--distance-tolerance", type=float, default=0.35,
+                              help="Maximum atom-to-template distance in angstrom (default: 0.35)")
+    parser_infer.add_argument("--cell-tolerance", type=float, default=0.05,
+                              help="Maximum lattice-vector difference in angstrom (default: 0.05)")
+    parser_infer.add_argument("--ambiguity-tolerance", type=float, default=0.01,
+                              help="Allowed per-atom cost gap for an alternate complete mapping, in angstrom (default: 0.01)")
+    parser_infer.set_defaults(func=cmd_sof_infer)
 
     from src.config import __version__ as version_str
     from src.config import GITHUB_REPO

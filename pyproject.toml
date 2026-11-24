@@ -39,6 +39,9 @@ dependencies = [
 poscarkit = "src.cli.poscarkit:main"
 
 [project.optional-dependencies]
+infer = [
+    "pymatgen>=2025.6.14",
+]
 dev = [
     "pytest>=7.4",
     "pymatgen>=2025.6.14",

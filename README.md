@@ -117,6 +117,42 @@ poscarkit import-to-model --csv pandat-data.csv --phase fcc -t 873 -o print
 With `-o print`, one temperature returns a JSON object; multiple temperatures return one JSON array in request order.
 `-o print` 指定一个温度时输出 JSON 对象；指定多个温度时按请求顺序输出一个 JSON 数组。
 
+### Infer SOFs · 从结构反推占位
+
+Install the optional POSCAR/CONTCAR reader from the repository root and supply a versioned site template. Give the origin as a fractional offset of the expanded cell and record the crystallographic choice in `origin_convention`.
+在仓库根目录安装可选的 POSCAR/CONTCAR 读取依赖，并提供带版本号的位点模板。原点用扩胞后的分数坐标偏移表示，在 `origin_convention` 中记录所用的晶体学约定，例如 B2 的哪类位点作为原点。
+
+```bash
+python -m pip install -e '.[infer]'
+poscarkit sof-infer --input CONTCAR --template site-template.json --target target-sof.json
+```
+
+The command writes `<input>.sof-inference.json` beside the input by default. The file must identify its elements. Distances and tolerances are in angstrom. If an alternate complete mapping fits within `--distance-tolerance` and its mean distance differs from the best mapping by at most `--ambiguity-tolerance`, the report identifies the ambiguous sites. Invalid mappings produce a diagnostic report and exit with status 2.
+默认在输入文件旁写出 `<input>.sof-inference.json`。输入必须能识别元素。距离和容差单位为 Å。若另一套完整配对也满足距离上限，且与最佳配对的每原子平均距离之差不超过 `--ambiguity-tolerance`，报告会列出歧义位点。非法映射会写入诊断报告并以状态码 2 退出。
+
+Minimal template and target examples
+
+```json
+{
+  "schema": "poscarkit.site-template/v1",
+  "lattice": [[2, 0, 0], [0, 3, 0], [0, 0, 4]],
+  "sites": [
+    {"site_id": "A-0", "fractional": [0, 0, 0], "group": "A", "tdb_sublattice": 1},
+    {"site_id": "B-0", "fractional": [0.5, 0.5, 0.5], "group": "B", "tdb_sublattice": 2}
+  ],
+  "factors": [2, 1, 1],
+  "origin": [0, 0, 0],
+  "origin_convention": "Origin at A-0 in the expanded cell"
+}
+```
+
+```json
+{"A": {"Al": 0.5, "Ti": 0.5}, "B": {"Al": 0.5, "Zr": 0.5}}
+```
+
+The expanded lattice is `diag(factors) @ lattice`. Each unit-cell site repeats along those factors. The template's `group` controls site assignment, so an element shared by multiple groups remains distinguishable by geometry. Target differences are reported as inferred fraction minus target fraction. The report also records the template, atom-to-site mapping, distance summary, group counts, and occupancy fractions.
+扩胞晶格按 `diag(factors) @ lattice` 计算，模板中的每个位点沿扩胞因子展开。分组由模板 `group` 决定，因此不同组共享同一元素时仍按几何位置区分。目标差定义为“反推占位分数 − 目标占位分数”。报告会保存模板、原子到位点的对应、距离统计、分组计数和占位分数。
+
 ### Supercell · 超胞生成
 
 ```bash
