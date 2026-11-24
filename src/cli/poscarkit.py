@@ -45,6 +45,7 @@ COMMANDS:
   separate      Separate a POSCAR file by groups
   import-to-model  Import SOFs from CSV/XLSX and run modeling
   sof-infer     Infer sublattice occupancies from POSCAR/CONTCAR and a site template
+  sro           Calculate Warren-Cowley short-range order from periodic structures
   surface       Generate surface slabs from bulk POSCAR
   thermo        Calculate Sconf and DeltaG from SOF data + TDB
 
@@ -62,7 +63,14 @@ EXAMPLES:
   poscarkit import-to-model --csv tc_exps.csv --phase fcc -t 473 873 1273
   poscarkit import-to-model --csv pandat-data.csv --phase fcc -t 873 -o print
   poscarkit sof-infer --input CONTCAR --template site-template.json --target target-sof.json
+  poscarkit sro --input POSCAR CONTCAR --outdir sro-results --nneigh 0 8 14
   poscarkit thermo --data sof_data.xlsx --tdb database.TDB --outdir output/
+
+SRO uses alpha_ij = 1 - P(j|i)/c_j (dimensionless): alpha < 0 means enrichment,
+alpha > 0 means depletion relative to whole-cell concentration. --nneigh gives
+cumulative directed periodic-image neighbors per center, not a distance cutoff.
+SRO writes one JSON and CSV per input under --outdir; invalid shells, self images,
+or failed template mapping are recorded as diagnostics and exit with status 2.
 """
     )
     return 0
@@ -414,6 +422,133 @@ def cmd_sof_infer(args: argparse.Namespace) -> int:
         for warning in report["warnings"]:
             print(f"Diagnostic: {warning}")
         return 2
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        logging.error(str(exc))
+        return 1
+
+
+def cmd_sro(args: argparse.Namespace) -> int:
+    import csv
+    import json
+
+    from src.modeling.site_geometry import SiteTemplate
+    from src.modeling.sof_infer import read_poscar_struct
+    from src.modeling.sro import calculate_sro
+
+    input_paths = [Path(path) for path in args.input]
+    output_dir = Path(args.outdir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        template = SiteTemplate.read_json(args.template) if args.template else None
+        if len({path.name for path in input_paths}) != len(input_paths):
+            raise ValueError("Input files must have distinct base names when written to one output directory")
+        exit_code = 0
+        csv_fields = [
+            "record_type", "shell", "cumulative_neighbor_start", "cumulative_neighbor_stop",
+            "center_group", "center_element", "neighbor_group", "neighbor_element",
+            "center_index", "neighbor_index", "center_atom_index", "neighbor_atom_index",
+            "center_site_id", "center_site_translation", "neighbor_site_id", "neighbor_site_translation",
+            "pair_count", "center_edges", "conditional_probability", "bulk_concentration",
+            "alpha", "image_translation", "distance_angstrom", "directed", "status", "diagnostic",
+        ]
+        for input_path in input_paths:
+            json_path = output_dir / f"{input_path.name}.sro.json"
+            csv_path = output_dir / f"{input_path.name}.sro.csv"
+            try:
+                struct = read_poscar_struct(input_path)
+                report = calculate_sro(
+                    struct,
+                    args.nneigh,
+                    template=template,
+                    distance_tolerance=args.distance_tolerance,
+                    cell_tolerance=args.cell_tolerance,
+                    ambiguity_tolerance=args.ambiguity_tolerance,
+                    distance_tie_tolerance=args.distance_tie_tolerance,
+                )
+                json_path.write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                with csv_path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=csv_fields)
+                    writer.writeheader()
+                    if report["status"] != "ok":
+                        writer.writerow({
+                            "record_type": "diagnostic", "status": report["status"],
+                            "diagnostic": " | ".join(report.get("warnings", [])),
+                        })
+                    for record in report.get("pair_counts", []):
+                        start, stop = record["cumulative_neighbor_range"]
+                        writer.writerow({
+                            "record_type": "element_pair", "shell": record["shell"],
+                            "cumulative_neighbor_start": start, "cumulative_neighbor_stop": stop,
+                            "center_element": record["center_element"], "neighbor_element": record["neighbor_element"],
+                            "pair_count": record["pair_count"], "center_edges": record["center_edges"],
+                            "conditional_probability": record["conditional_probability"] if record["conditional_probability"] is not None else "null",
+                            "bulk_concentration": record["bulk_concentration"] if record["bulk_concentration"] is not None else "null",
+                            "alpha": record["alpha"] if record["alpha"] is not None else "null",
+                            "directed": True,
+                        })
+                    for record in report.get("group_pair_counts") or []:
+                        writer.writerow({
+                            "record_type": "group_pair", "shell": record["shell"],
+                            "center_group": record["center_group"], "center_element": record["center_element"],
+                            "neighbor_group": record["neighbor_group"], "neighbor_element": record["neighbor_element"],
+                            "pair_count": record["pair_count"], "directed": True,
+                        })
+                    for record in report.get("directed_edges", []):
+                        start, stop = record["cumulative_neighbor_range"]
+                        writer.writerow({
+                            "record_type": "directed_edge", "shell": record["shell"],
+                            "cumulative_neighbor_start": start, "cumulative_neighbor_stop": stop,
+                            "center_index": record["center_index"], "neighbor_index": record["neighbor_index"],
+                            "center_atom_index": record["center_atom_index"],
+                            "neighbor_atom_index": record["neighbor_atom_index"],
+                            "center_site_id": record["center_site_id"],
+                            "center_site_translation": json.dumps(record["center_site_translation"]),
+                            "center_group": record["center_group"], "center_element": record["center_element"],
+                            "neighbor_site_id": record["neighbor_site_id"],
+                            "neighbor_site_translation": json.dumps(record["neighbor_site_translation"]),
+                            "neighbor_group": record["neighbor_group"], "neighbor_element": record["neighbor_element"],
+                            "image_translation": json.dumps(record["image_translation"]),
+                            "distance_angstrom": record["distance_angstrom"], "directed": True,
+                        })
+                    for record in report.get("periodic_translation_pair_counts", []):
+                        writer.writerow({
+                            "record_type": "periodic_image_pair", "shell": record["shell"],
+                            "center_element": record["center_element"], "neighbor_element": record["neighbor_element"],
+                            "pair_count": record["pair_count"],
+                            "image_translation": json.dumps(record["image_translation"]), "directed": True,
+                        })
+                print(f"{input_path}: {report['status']} -> {json_path}, {csv_path}")
+                if report["status"] != "ok":
+                    for warning in report.get("warnings", []):
+                        print(f"Diagnostic: {warning}")
+                    exit_code = 2
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                diagnostic = {
+                    "schema": "poscarkit.sro/v1", "status": "input_error",
+                    "shell_geometry_source": (
+                        "template_ideal_expanded_lattice_and_sites" if template is not None
+                        else "input_structure_actual_geometry"
+                    ),
+                    "cumulative_neighbor_boundaries": list(args.nneigh),
+                    "warnings": [str(exc)],
+                }
+                json_path.write_text(
+                    json.dumps(diagnostic, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                with csv_path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=csv_fields)
+                    writer.writeheader()
+                    writer.writerow({
+                        "record_type": "diagnostic", "status": diagnostic["status"],
+                        "diagnostic": " | ".join(diagnostic["warnings"]),
+                    })
+                logging.error(f"{input_path}: {exc}")
+                exit_code = 1
+        return exit_code
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         logging.error(str(exc))
         return 1
@@ -945,6 +1080,37 @@ def main() -> int:
     parser_infer.add_argument("--ambiguity-tolerance", type=float, default=0.01,
                               help="Allowed per-atom cost gap for an alternate complete mapping, in angstrom (default: 0.01)")
     parser_infer.set_defaults(func=cmd_sof_infer)
+
+    parser_sro = subparsers.add_parser(
+        "sro",
+        help="Calculate Warren-Cowley short-range order",
+        description=(
+            "Calculate alpha_ij = 1 - P(j|i)/c_j for cumulative nearest-neighbor shells. "
+            "Negative alpha means enrichment and positive alpha means depletion relative to whole-cell concentration."
+        ),
+        epilog=(
+            "--nneigh values are cumulative directed periodic-image neighbor counts per center, beginning at 0; "
+            "they are not distances. Distances and distance-tie tolerance are in angstrom. With --template, shells "
+            "come from the ideal expanded template lattice and sites, while mapped input species are projected "
+            "onto those sites. Outputs one JSON and CSV per input in --outdir. Invalid shell boundaries, self "
+            "images, or failed template mappings are written as diagnostics and exit 2."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser_sro.add_argument("--input", nargs="+", required=True, help="One or more POSCAR/CONTCAR files")
+    parser_sro.add_argument("--outdir", default="sro-results", help="Output directory (default: sro-results)")
+    parser_sro.add_argument("--nneigh", nargs="+", type=int, required=True, metavar="N",
+                            help="Cumulative neighbor boundaries per center, e.g. 0 8 14")
+    parser_sro.add_argument("--template", help="Optional M1a SiteTemplate JSON for group/site pair counts")
+    parser_sro.add_argument("--distance-tolerance", type=float, default=0.35,
+                            help="Template map distance tolerance in angstrom (default: 0.35)")
+    parser_sro.add_argument("--cell-tolerance", type=float, default=0.05,
+                            help="Template map lattice-vector tolerance in angstrom (default: 0.05)")
+    parser_sro.add_argument("--ambiguity-tolerance", type=float, default=0.01,
+                            help="Allowed per-atom cost gap for alternate template mapping, in angstrom")
+    parser_sro.add_argument("--distance-tie-tolerance", type=float, default=1e-5,
+                            help="Distances within this angstrom gap cannot be split across shell boundaries")
+    parser_sro.set_defaults(func=cmd_sro)
 
     from src.config import __version__ as version_str
     from src.config import GITHUB_REPO

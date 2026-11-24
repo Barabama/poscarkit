@@ -128,7 +128,7 @@ poscarkit sof-infer --input CONTCAR --template site-template.json --target targe
 ```
 
 The command writes `<input>.sof-inference.json` beside the input by default. The file must identify its elements. Distances and tolerances are in angstrom. If an alternate complete mapping fits within `--distance-tolerance` and its mean distance differs from the best mapping by at most `--ambiguity-tolerance`, the report identifies the ambiguous sites. Invalid mappings produce a diagnostic report and exit with status 2.
-默认在输入文件旁写出 `<input>.sof-inference.json`。输入必须能识别元素。距离和容差单位为 Å。若另一套完整配对也满足距离上限，且与最佳配对的每原子平均距离之差不超过 `--ambiguity-tolerance`，报告会列出歧义位点。非法映射会写入诊断报告并以状态码 2 退出。
+默认在输入文件旁写出 `<input>.sof-inference.json`。输入必须能识别元素。距离和容差单位为 Å。若另一套完整配对也满足距离上限，且与最佳配对的每原子平均距离之差在歧义容差以内，报告会列出对应的两组候选位点。重复、超距或歧义会写入诊断报告，命令返回状态码 2。
 
 Minimal template and target examples
 
@@ -152,6 +152,22 @@ Minimal template and target examples
 
 The expanded lattice is `diag(factors) @ lattice`. Each unit-cell site repeats along those factors. The template's `group` controls site assignment, so an element shared by multiple groups remains distinguishable by geometry. Target differences are reported as inferred fraction minus target fraction. The report also records the template, atom-to-site mapping, distance summary, group counts, and occupancy fractions.
 扩胞晶格按 `diag(factors) @ lattice` 计算，模板中的每个位点沿扩胞因子展开。分组由模板 `group` 决定，因此不同组共享同一元素时仍按几何位置区分。目标差定义为“反推占位分数 − 目标占位分数”。报告会保存模板、原子到位点的对应、距离统计、分组计数和占位分数。
+
+### Short-range order · 短程有序
+
+```bash
+poscarkit sro --input POSCAR CONTCAR --outdir sro-results --nneigh 0 8 14
+poscarkit sro --input CONTCAR --outdir sro-results --nneigh 0 8 14 --template site-template.json
+```
+
+`--nneigh` gives strictly increasing **cumulative directed neighbor counts per center**, beginning with 0. It is not a distance cutoff. The command writes `<input-name>.sro.json` and `<input-name>.sro.csv` for each input under `--outdir`. JSON records the shell boundaries and distances, elemental pair counts, conditional probabilities, bulk concentrations, Warren–Cowley α, and directed periodic-image edges. CSV includes element and optional group pair records plus each directed edge's site indices and image translation.
+`--nneigh` 是每个中心的**累计有向邻居数**，必须从 0 开始严格递增；它不是距离截断值。命令为每个输入在 `--outdir` 下写出 `<输入文件名>.sro.json` 和 `<输入文件名>.sro.csv`。JSON 记录壳层边界与距离、元素配对计数、条件概率、全胞元素浓度、Warren–Cowley α 及周期像有向边。CSV 包含元素和可选分组配对，以及带位点索引和周期像位移的逐边记录。
+
+The dimensionless parameter is `αᵢⱼ = 1 − P(j|i)/cⱼ`: rows are center elements, columns are neighbor elements, and `cⱼ` is the whole-cell concentration. `α < 0` means neighbor `j` is enriched relative to that reference; `α > 0` means it is depleted. Undefined values are JSON `null`, never zero. This whole-cell reference is reported separately from the finite-cell S/R references used by the later SQS comparison.
+无量纲参数为 `αᵢⱼ = 1 − P(j|i)/cⱼ`：行是中心元素，列是邻居元素，`cⱼ` 为全胞浓度。`α < 0` 表示邻居 `j` 相对该参考富集，`α > 0` 表示贫化；未定义值用 JSON `null` 表示，不填零。这里的全胞参考与后续 SQS 对照中的有限胞 S/R 参考分开报告。
+
+Without `--template`, shells are ranked from the input structure's actual lattice and coordinates. With `--template`, POSCAR atoms are mapped by M1a, their species are projected onto template sites, and every input uses the same ideal expanded-template periodic shell graph. This makes a relaxed CONTCAR comparable to its unrelaxed POSCAR without re-ranking neighbors by relaxed distances. The JSON states the selected shell-geometry source. If a requested boundary splits tied neighbors, or a requested shell contains a periodic image of the same atom, the command writes a diagnostic report and exits with status 2. Choose a complete distance shell; enlarge the supercell or reduce `--nneigh` to avoid self images.
+不提供 `--template` 时，按输入结构的实际晶格和坐标排序划壳。提供模板时，先按 M1a 映射 POSCAR 原子并将元素投到模板位点，再对所有输入使用同一套理想扩胞模板周期壳层图。这样弛豫后的 CONTCAR 与弛豫前 POSCAR 可直接比较，不会因实际距离变化而重新排序。JSON 会标明壳层几何来源。若壳层边界切开等距邻居，或请求壳层包含同一原子的周期像，命令会写诊断报告并以状态码 2 退出。请选择完整距离壳层；扩大超胞或减少 `--nneigh` 可避免自像。
 
 ### Supercell · 超胞生成
 
