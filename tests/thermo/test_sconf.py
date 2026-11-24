@@ -57,6 +57,16 @@ class TestSconf(unittest.TestCase):
         expected = -R * 0.75 * (0.5 * np.log(0.5) + 0.5 * np.log(0.5))
         self.assertAlmostEqual(s, expected, places=4)
 
+    def test_exact_per_mole_entropy_with_sublattice_weight(self):
+        """A pure 1a site and 1/3:2/3 mixing on 3c use the 3/4 site weight."""
+        result = calc_sconf(
+            [{"Co": 1.0}, {"Co": 1 / 3, "Ti": 2 / 3}], [0.25, 0.75]
+        )
+        expected = -R * 0.75 * (
+            (1 / 3) * np.log(1 / 3) + (2 / 3) * np.log(2 / 3)
+        )
+        self.assertAlmostEqual(result, expected, places=10)
+
 
 if __name__ == "__main__":
     unittest.main()

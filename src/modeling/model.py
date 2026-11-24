@@ -55,15 +55,16 @@ def _integer_fractions(
 
     # Adjusting rounding errors
     if rounded_total != target_total:
-        diffs = [
-            (s, float(abs(f - round(f))), 1 if f - round(f) > 0 else -1)
-            for s, f in super_fracts.items()
-        ]
-        diffs.sort(key=lambda x: x[1], reverse=True)
         adjustment = target_total - rounded_total
-
-        for i in range(min(abs(adjustment), len(diffs))):
-            symbol, decimal, direction = diffs[i]
+        direction = 1 if adjustment > 0 else -1
+        # Pick the largest residuals when filling sites and the smallest when
+        # removing excess counts. Sorting by magnitude can correct the wrong way.
+        candidates = sorted(
+            super_fracts,
+            key=lambda s: direction * (super_fracts[s] - fracts_rounded[s]),
+            reverse=True,
+        )
+        for symbol in candidates[:abs(adjustment)]:
             fracts_rounded[symbol] += direction
 
     # Fill in adjusted values and delta

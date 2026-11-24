@@ -100,8 +100,11 @@ def _find_T_col(df: pd.DataFrame) -> str:
 
 
 def _T_indices(df: pd.DataFrame, T_common: np.ndarray) -> np.ndarray:
-    t_col = _find_T_col(df)
-    return np.where(np.isin(np.round(df[t_col].values, 6), T_common))[0]
+    temperatures = np.round(df[_find_T_col(df)].values, 6)
+    indices = np.flatnonzero(np.isin(temperatures, T_common))
+    # T_common is sorted. Each input table must follow that same order, not
+    # its own row order, or SOFs and thermodynamic values get mislabeled.
+    return indices[np.argsort(temperatures[indices], kind="stable")]
 
 
 def _align_and_extract_T(

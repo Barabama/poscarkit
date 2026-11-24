@@ -57,6 +57,7 @@ def run_import_to_model(
     phase_cfg = cfg.get(phase.upper(), {})
 
     results: list[Path] = []
+    print_payload: list[dict] = []
     outdir_p = Path(outdir)
     outdir_p.mkdir(parents=True, exist_ok=True)
 
@@ -67,7 +68,7 @@ def run_import_to_model(
         structure_info = build_structure_info(phase_cfg, sofs_by_site)
 
         if output_mode == "print":
-            print(json.dumps({"T": T, "sofs": sofs_by_site}, indent=2))
+            print_payload.append({"T": T, "sofs": sofs_by_site})
             continue
 
         if output_mode == "save-config":
@@ -97,6 +98,10 @@ def run_import_to_model(
             iterations=iterations,
         )
         results.extend(run_results)
+
+    if output_mode == "print":
+        payload = print_payload[0] if len(print_payload) == 1 else print_payload
+        print(json.dumps(payload, indent=2))
 
     return results
 

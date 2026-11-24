@@ -5,12 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build & test
 
 ```bash
-pip install -e .                        # editable install (needed for import paths)
-python -m unittest discover tests       # run all tests
-python -m unittest tests.modeling.test_simple_poscar   # single test module
+python -m pip install -e ".[dev]"
+python -m pytest tests/ -ra --tb=short
+python -m pytest tests/modeling/test_supercell.py -q
 ```
 
-Tests use `unittest`, not pytest (despite the pytest dependency). The `[tool.pytest.ini_options]` in pyproject.toml only sets `pythonpath`.
+Use pytest to collect both the `unittest.TestCase` classes and standalone regression tests. Assert a user-visible result via a public command or workflow, using independent expected values and pymatgen to read POSCAR outputs. GUI tests require a working display.
 
 ## Entry points
 

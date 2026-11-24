@@ -114,6 +114,9 @@ poscarkit import-to-model --csv tc_exps.csv --phase fcc -t 473 873 1273
 poscarkit import-to-model --csv pandat-data.csv --phase fcc -t 873 -o print
 ```
 
+With `-o print`, one temperature returns a JSON object; multiple temperatures return one JSON array in request order.
+`-o print` 指定一个温度时输出 JSON 对象；指定多个温度时按请求顺序输出一个 JSON 数组。
+
 ### Supercell · 超胞生成
 
 ```bash
@@ -251,14 +254,13 @@ Custom phases can be added · 可添加自定义相 (see `config.toml` Advanced 
 ## Testing · 测试
 
 ```bash
-python -m unittest discover tests             # all tests · 全部测试
-python -m unittest tests.modeling.test_simple_poscar
-python -m unittest tests.modeling.test_countcn
-python -m unittest tests.modeling.test_slice
-python -m unittest tests.modeling.test_supercell
-python -m unittest tests.modeling.test_surface
-python -m unittest tests.workflow.test_modeling
+python -m pip install -e ".[dev]"
+python -m pytest tests/ -ra --tb=short          # same collection as release CI · 与发版 CI 收集一致
+python -m pytest tests/modeling/test_supercell.py -q
 ```
+
+The test extra includes pymatgen for independent POSCAR validation. Tk GUI tests require a working display.
+测试依赖中的 pymatgen 用于独立校验 POSCAR；Tk 图形界面测试需要可用的显示环境。
 
 ---
 

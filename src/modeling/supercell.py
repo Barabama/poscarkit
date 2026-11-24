@@ -50,7 +50,8 @@ def make_supercell(struct: Struct, factors: tuple[int, int, int]) -> Struct:
 
     # New struct
     matrix = np.array([[n, 0, 0], [0, m, 0], [0, 0, p]])
-    new_cell = _clean_matrix(np.dot(struct.cell, matrix))
+    # POSCAR stores lattice vectors as rows: scale each basis vector, not each Cartesian axis.
+    new_cell = _clean_matrix(matrix @ struct.cell)
     new_struct = Struct(cell=new_cell, is_direct=True)
     for idx, coord in progress(enumerate(super_coords), total=len(super_coords)):
         atom = struct[idx // (n * m * p)]

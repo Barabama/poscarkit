@@ -1,79 +1,33 @@
-import shutil
-import tempfile
-import unittest
-from pathlib import Path
+"""A POSCAR produced by either public supercell backend must preserve the geometry."""
 
 import numpy as np
-
-from src.modeling.supercell import make_supercell, unitcell2file, supercell2file
-from src.modeling.base import Struct, Atom
-from src.modeling.base import SimplePoscar
-
-poscar = """SYSTEM=Au1Cu3-FCC
- 1.0000000000000000
-    3.7740000000000000    0.0000000000000000    0.0000000000000000
-    0.0000000000000000    3.7740000000000000    0.0000000000000000
-    0.0000000000000000    0.0000000000000000    3.7740000000000000
-  Au  Cu
-   1   3
-Selective dynamics
-Direct
- 0.0000000000000000 0.0000000000000000 0.0000000000000000 T T T # 1a-Au-#1
- 0.0000000000000000 0.5000000000000000 0.5000000000000000 T T T # 3c-Cu-#1
- 0.5000000000000000 0.0000000000000000 0.5000000000000000 T T T # 3c-Cu-#2
- 0.5000000000000000 0.5000000000000000 0.0000000000000000 T T T # 3c-Cu-#3
-"""
-
-structure_info = {
-    "cell": [[3.774, 0.0, 0.0], [0.0, 3.774, 0.0], [0.0, 0.0, 3.774]],
-    "1a": {"atoms": ("Au", [[0.0, 0.0, 0.0]]), "sofs": {"V": 1.0}},
-    "3c": {
-        "atoms": ("Cu", [[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]),
-        "sofs": {"Co": 4.444e-1, "Ni": 0.4444, "V": 0.1112},
-    },
-}
+import pytest
+from pymatgen.core import Structure
+from pymatgen.io.vasp import Poscar
 
 
-class TestSupercell(unittest.TestCase):
-    def test_simple_supercell_workflow(self):
-        """Test simple supercell workflow including unitcell creation, supercell generation and file saving."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
+@pytest.mark.parametrize(
+    "backend_flag", [pytest.param((), id="default"), pytest.param(("--by-ase",), id="ase")]
+)
+def test_skew_cell_expands_along_its_basis_vectors(tmp_path, cli, backend_flag):
+    mother = Structure(
+        [[3, 0, 0], [1, 4, 0], [0.5, 0.5, 5]], ["Si"], [[0.2, 0.1, 0.3]]
+    )
+    Poscar(mother).write_file(tmp_path / "mother.vasp")
+    result = cli("supercell", "--poscar", "mother.vasp", "--factors", 2, 3, 1,
+                 "--outdir", "expanded", *backend_flag)
+    assert result.returncode == 0, result.stderr
+    (output,) = (tmp_path / "expanded").glob("*.vasp")
+    expanded = Poscar.from_file(output).structure
 
-            # Step 1: Create unitcell file from structure info
-            unitcell_file = unitcell2file(structure_info, temp_path)
-            self.assertTrue(unitcell_file.exists(), "Unitcell file should be created")
-
-            # Step 2: Generate supercell from unitcell file
-            factors = (2, 2, 2)
-            supercell_file = supercell2file(unitcell_file, temp_path, factors)
-            self.assertTrue(supercell_file.exists(), "Supercell file should be created")
-
-            # Step 3: Read supercell and check atom count
-            # Read the unitcell to determine initial atom count
-            unitcell_struct = SimplePoscar.read_poscar(unitcell_file)
-            initial_atoms = len(unitcell_struct)
-
-            # Read supercell structure and verify atom count
-            supercell_struct = SimplePoscar.read_poscar(supercell_file)
-            expected_atoms = initial_atoms * factors[0] * factors[1] * factors[2]
-            self.assertEqual(
-                len(supercell_struct),
-                expected_atoms,
-                f"Supercell should have {expected_atoms} atoms",
-            )
-
-            # Step 4: Verify basic properties of the supercell
-            # Read the supercell file to check it was created correctly
-            with open(supercell_file, "r") as f:
-                content = f.read()
-
-            # Check that the comment contains supercell information
-            self.assertIn(
-                "Supercell-2x2x2",
-                content,
-                "Supercell file should contain correct comment",
-            )
-
-            # Check that the file is not empty
-            self.assertGreater(len(content), 0, "Supercell file should not be empty")
+    # Hand reference: each factor scales one entire lattice vector, not one
+    # Cartesian coordinate. The input Si is at (0.85, 0.55, 1.5) Å.
+    np.testing.assert_allclose(
+        expanded.lattice.matrix, [[6, 0, 0], [3, 12, 0], [0.5, 0.5, 5]], atol=1e-8
+    )
+    assert expanded.composition.as_dict() == {"Si": 6}
+    expected = [[0.85 + 3*i + j, 0.55 + 4*j, 1.5] for i in range(2) for j in range(3)]
+    expected_frac = expanded.lattice.get_fractional_coords(expected)
+    near = expanded.lattice.get_all_distances(expected_frac, expanded.frac_coords) < 1e-7
+    np.testing.assert_array_equal(near.sum(axis=0), np.ones(6, dtype=int))
+    np.testing.assert_array_equal(near.sum(axis=1), np.ones(6, dtype=int))

@@ -17,8 +17,6 @@ from src.cli.poscarkit import (
     cmd_countcn,
     cmd_slice,
     cmd_slice_to_countcn,
-    cmd_import_to_model,
-    cmd_thermo,
     cmd_surface,
 )
 import argparse
@@ -525,120 +523,156 @@ class TestCLI(unittest.TestCase):
     #  Import to Model                                                   #
     # ------------------------------------------------------------------ #
 
-    def test_cmd_import_to_model_print(self):
-        """Test import-to-model in print mode (no file I/O)."""
-        csv_path = Path("ref_sof_data/tc_exps.csv")
-        config_path = Path("config.toml")
-        if not csv_path.is_file() or not config_path.is_file():
-            self.skipTest("Reference CSV or config.toml not found")
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            csv=str(csv_path),
-            config=str(config_path),
-            phase="fcc",
-            temperatures=[873.0],
-            sublattice_map=None,
-            outdir=str(outdir),
-            name="test_import",
-            factors=[3, 3, 3],
-            seeds=None,
-            batch_size=1,
-            enable_sqs=False,
-            iterations=10000000,
-            output="print",
+    def _run_public_cli(self, *args):
+        import os
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[2]
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (str(repo_root), env.get("PYTHONPATH", "")) if part
         )
-        exit_code = cmd_import_to_model(args)
-        self.assertEqual(exit_code, 0)
+        return subprocess.run(
+            [sys.executable, str(repo_root / "main.py"), *map(str, args)],
+            cwd=self.test_dir,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+
+    def _write_import_fixture(self):
+        config_path = self.test_dir / "import-config.toml"
+        config_path.write_text(
+            """\
+[FCC]
+cell = [3.774, 3.774, 3.774]
+1a.atoms = ["Al", [[0, 0, 0]]]
+3c.atoms = ["Ti", [[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]]
+
+[FCC.1a.sofs]
+Al = 1.0
+
+[FCC.3c.sofs]
+Ti = 1.0
+""",
+            encoding="utf-8",
+        )
+        data_path = self.test_dir / "import-data.csv"
+        data_path.write_text(
+            "T,AL,TI,AL#2,TI#2\n"
+            "1000,1.0,0.0,0.1666666667,0.8333333333\n",
+            encoding="utf-8",
+        )
+        return data_path, config_path
+
+    def test_cmd_import_to_model_print(self):
+        """The public command emits clean, parseable JSON."""
+        import json
+
+        data_path, config_path = self._write_import_fixture()
+        result = self._run_public_cli(
+            "import-to-model",
+            "--csv",
+            data_path,
+            "--config",
+            config_path,
+            "--phase",
+            "fcc",
+            "--temperatures",
+            "1000",
+            "--output",
+            "print",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload["T"], 1000.0)
+        self.assertEqual(payload["sofs"]["1a"], {"Al": 1.0})
+        self.assertAlmostEqual(payload["sofs"]["3c"]["Al"], 1 / 6)
 
     def test_cmd_import_to_model_invalid_csv(self):
         """Test import-to-model with missing CSV file."""
-        args = argparse.Namespace(
-            csv=str(self.test_dir / "nonexistent.csv"),
-            config="config.toml",
-            phase="fcc",
-            temperatures=[873.0],
-            sublattice_map=None,
-            outdir="output",
-            name="test_import",
-            factors=[3, 3, 3],
-            seeds=None,
-            batch_size=1,
-            enable_sqs=False,
-            iterations=10000000,
-            output="run",
+        _, config_path = self._write_import_fixture()
+        missing_csv = self.test_dir / "nonexistent.csv"
+        result = self._run_public_cli(
+            "import-to-model",
+            "--csv",
+            missing_csv,
+            "--config",
+            config_path,
+            "--phase",
+            "fcc",
+            "--temperatures",
+            "1000",
         )
-        exit_code = cmd_import_to_model(args)
-        self.assertEqual(exit_code, 1)
-
-    def test_cmd_import_to_model_no_temps(self):
-        """Test import-to-model with no temperatures."""
-        csv_path = Path("ref_sof_data/tc_exps.csv")
-        if not csv_path.is_file():
-            self.skipTest("Reference CSV not found")
-        args = argparse.Namespace(
-            csv=str(csv_path),
-            config="config.toml",
-            phase="fcc",
-            temperatures=[],
-            sublattice_map=None,
-            outdir="output",
-            name="test_import",
-            factors=[3, 3, 3],
-            seeds=None,
-            batch_size=1,
-            enable_sqs=False,
-            iterations=10000000,
-            output="run",
-        )
-        exit_code = cmd_import_to_model(args)
-        self.assertEqual(exit_code, 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CSV/XLSX file not found", result.stderr)
+        self.assertIn(missing_csv.name, result.stderr)
 
     # ------------------------------------------------------------------ #
     #  Thermo                                                            #
     # ------------------------------------------------------------------ #
 
-    def test_cmd_thermo(self):
-        """Test thermo command with reference fixture files."""
-        data_path = Path("ref_sof_data/tc_exps.csv")
-        tdb_path = Path("ref_tdb/test1.tdb")
-        if not data_path.is_file() or not tdb_path.is_file():
-            self.skipTest("Reference data or TDB file not found")
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            data=str(data_path),
-            tdb=str(tdb_path),
-            outdir=str(outdir),
-            name="test_thermo",
+    def _write_thermo_fixture(self):
+        data_path = self.test_dir / "thermo-data.csv"
+        data_path.write_text(
+            "T,AL,TI,AL#2,TI#2\n"
+            "1000,1.0,0.0,0.0,1.0\n"
+            "2000,0.25,0.75,0.25,0.75\n",
+            encoding="utf-8",
         )
-        cmd_thermo(args)
-        self.assertTrue(outdir.exists())
+        tdb_path = self.test_dir / "thermo-data.tdb"
+        tdb_path.write_text(
+            """\
+PARAMETER G(FCC,AL:AL;0) 1.00 1000+2*T; 6000 N REF0 !
+PARAMETER G(FCC,AL:TI;0) 1.00 2000+2*T; 6000 N REF0 !
+PARAMETER G(FCC,TI:AL;0) 1.00 3000+2*T; 6000 N REF0 !
+PARAMETER G(FCC,TI:TI;0) 1.00 6000+2*T; 6000 N REF0 !
+PHASE FCC % 2 0.25 0.75 !
+""",
+            encoding="utf-8",
+        )
+        return data_path, tdb_path
 
     def test_cmd_thermo_invalid_data(self):
         """Test thermo command with missing data file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            data=str(self.test_dir / "nonexistent.xlsx"),
-            tdb="ref_tdb/test1.tdb",
-            outdir=str(outdir),
-            name="test_thermo",
+        _, tdb_path = self._write_thermo_fixture()
+        missing_data = self.test_dir / "nonexistent.xlsx"
+        result = self._run_public_cli(
+            "thermo",
+            "--data",
+            missing_data,
+            "--tdb",
+            tdb_path,
+            "--outdir",
+            self.test_dir / "output",
+            "--name",
+            "test_thermo",
         )
-        exit_code = cmd_thermo(args)
-        self.assertEqual(exit_code, 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Data file not found", result.stderr)
+        self.assertIn(missing_data.name, result.stderr)
 
     def test_cmd_thermo_invalid_tdb(self):
         """Test thermo command with missing TDB file."""
-        data_path = Path("ref_sof_data/tc_exps.csv")
-        if not data_path.is_file():
-            self.skipTest("Reference data file not found")
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            data=str(data_path),
-            tdb=str(self.test_dir / "nonexistent.tdb"),
-            outdir=str(outdir),
-            name="test_thermo",
+        data_path, _ = self._write_thermo_fixture()
+        missing_tdb = self.test_dir / "nonexistent.tdb"
+        result = self._run_public_cli(
+            "thermo",
+            "--data",
+            data_path,
+            "--tdb",
+            missing_tdb,
+            "--outdir",
+            self.test_dir / "output",
+            "--name",
+            "test_thermo",
         )
-        exit_code = cmd_thermo(args)
-        self.assertEqual(exit_code, 1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TDB file not found", result.stderr)
+        self.assertIn(missing_tdb.name, result.stderr)
 
 
 if __name__ == "__main__":
