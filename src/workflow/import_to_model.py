@@ -9,6 +9,7 @@ from src.io.readers import detect_format, read as read_sof_data
 from src.io.ir import get_sofs_at, build_structure_info, parse_sublattice_map
 from src.workflow.modeling import run_modeling
 from src.config import normalize_config_keys
+from src.config.sof import write_sofs
 
 
 def run_import_to_model(
@@ -23,8 +24,11 @@ def run_import_to_model(
     seeds: list[int | None] | None = None,
     batch_size: int = 1,
     enable_sqs: bool = False,
-    iterations: int = int(1e7),
+    iterations: int | None = None,
     output_mode: str = "run",
+    sqs_engine: str | None = None,
+    nneigh: list[int] | None = None,
+    compare_methods: bool = False,
 ) -> list[Path]:
     """Read CSV/XLSX site-fraction data and run modeling for each temperature.
 
@@ -40,8 +44,11 @@ def run_import_to_model(
         seeds: Shuffle seeds (None = no seed).
         batch_size: Modeling batch size.
         enable_sqs: Enable SQS generation.
-        iterations: SQS iterations.
+        iterations: SQS search budget. None uses the selected engine's default.
         output_mode: "run" | "save-config" | "print".
+        sqs_engine: Choose v2 (default) or archive v1 when SQS is enabled.
+        nneigh: Optional cumulative neighbor shell boundaries for v2.
+        compare_methods: Generate ordinary SQS and SOF-shuffle controls for v2.
 
     Returns:
         List of output paths (empty for print mode).
@@ -73,22 +80,16 @@ def run_import_to_model(
 
         if output_mode == "save-config":
             out_config = outdir_p / f"config_{int(T)}K.toml"
-            _write_config_snippet(config_path, phase, sofs_by_site, out_config)
+            write_sofs(Path(config_path), out_config, phase, sofs_by_site)
             logging.info(f"Config saved to {out_config}")
             results.append(out_config)
             continue
 
         # output_mode == "run"
         name_t = f"{name}_{int(T)}K"
-        poscar_path = outdir_p / name_t
-        poscar_path.mkdir(parents=True, exist_ok=True)
-        # Generate unitcell from structure_info for run_modeling
-        from src.modeling.supercell import unitcell2file
-        uc = unitcell2file(structure_info=structure_info, outdir=poscar_path)
-
         run_results = run_modeling(
             name=name_t,
-            poscar=uc,
+            poscar=Path(),
             outdir=outdir_p,
             supercell_factors=factors,
             structure_info=structure_info,
@@ -96,6 +97,10 @@ def run_import_to_model(
             batch_size=batch_size,
             enable_sqs=enable_sqs,
             iterations=iterations,
+            sqs_engine=sqs_engine,
+            nneigh=nneigh,
+            compare_methods=compare_methods,
+            phase_name=phase,
         )
         results.extend(run_results)
 
@@ -104,46 +109,3 @@ def run_import_to_model(
         print(json.dumps(payload, indent=2))
 
     return results
-
-
-def _write_config_snippet(
-    config_path: str,
-    phase: str,
-    sofs_by_site: dict[str, dict[str, float]],
-    out_path: Path,
-):
-    """Write a modified config.toml with updated SOF sections."""
-    import re
-    phase_upper = phase.upper()
-    with open(config_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-
-    wanted = {f"{phase_upper}.{site}.sofs": sofs
-              for site, sofs in sofs_by_site.items()}
-    new_lines = []
-    skip_section = False
-    seen: set[str] = set()
-    for line in lines:
-        m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
-        if m:
-            section = m.group(1).strip()
-            skip_section = section in wanted
-            if skip_section:
-                new_lines.append(line)
-                for elem, val in sorted(wanted[section].items()):
-                    new_lines.append(f"{elem} = {val:.6g}\n")
-                new_lines.append("\n")
-                seen.add(section)
-                continue
-        if skip_section and line.strip() and not line.strip().startswith("#"):
-            continue
-        new_lines.append(line)
-    for section, sofs in wanted.items():
-        if section not in seen:
-            new_lines.append(f"\n[{section}]\n")
-            for elem, val in sorted(sofs.items()):
-                new_lines.append(f"{elem} = {val:.6g}\n")
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)

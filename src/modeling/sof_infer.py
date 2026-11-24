@@ -20,9 +20,9 @@ def read_poscar_struct(path: str | Path) -> Struct:
     """Read POSCAR/CONTCAR without de-duplication, preserving input atom order."""
     try:
         from pymatgen.io.vasp import Poscar
-    except ImportError as exc:  # pragma: no cover - depends on installation extra
+    except ImportError as exc:  # pragma: no cover - requires an incomplete installation
         raise RuntimeError(
-            "SOF inference file input requires pymatgen. From the POSCARKIT checkout, run `pip install -e '.[infer]'`."
+            "SOF inference file input requires pymatgen. Install POSCARKIT with its dependencies (`pip install -e .`)."
         ) from exc
 
     poscar = Poscar.from_file(

@@ -12,7 +12,7 @@ from src.modeling.base import SimplePoscar
 from src.modeling.countcn import CNCounter
 from src.modeling.layers import DEFAULT_LAYER_GAP
 from src.modeling.slice import Slicer
-from src.workflow.modeling import run_modeling
+from src.workflow.modeling import DEFAULT_SQS_ENGINE, run_modeling
 from src.modeling.supercell import unitcell2file, supercell2file
 from src.workflow.slice_to_countcn import slice2files_with_countcn
 from src.workflow.thermo import run_thermo
@@ -86,7 +86,12 @@ def cmd_modeling(args: argparse.Namespace) -> int:
     seeds = args.seeds if args.seeds else [None]
     batch_size = args.batch_size
     enable_sqs = args.enable_sqs
-    iterations = args.iterations
+    iterations = getattr(args, "iterations", None)
+    sqs_engine = getattr(args, "sqs_engine", None)
+    template = Path(args.template) if getattr(args, "template", None) else None
+    nneigh = getattr(args, "nneigh", None)
+    strict_total_counts = _parse_element_counts(getattr(args, "strict_total_counts", None))
+    compare_methods = getattr(args, "compare_methods", False)
 
     structure_info: dict[str, Any] = {}
 
@@ -117,12 +122,43 @@ def cmd_modeling(args: argparse.Namespace) -> int:
         batch_size=batch_size,
         enable_sqs=enable_sqs,
         iterations=iterations,
+        sqs_engine=sqs_engine,
+        template_path=template,
+        nneigh=nneigh,
+        strict_total_counts=strict_total_counts,
+        compare_methods=compare_methods,
+        phase_name=phase,
     )
 
     logging.info(f"Modeling completed. Generated {len(results)} structures:")
     for result in results:
         logging.info(f"  - {result}")
     return 0
+
+
+def _parse_element_counts(values: list[str] | None) -> dict[str, int] | None:
+    if not values:
+        return None
+    result: dict[str, int] = {}
+    for value in values:
+        if "=" not in value:
+            raise ValueError(f"Invalid element count {value!r}; use ELEMENT=COUNT")
+        element, raw_count = value.split("=", 1)
+        element = element.strip()
+        if not element or element in result:
+            raise ValueError(f"Invalid or repeated element in strict total counts: {element!r}")
+        try:
+            count = int(raw_count)
+        except ValueError as exc:
+            raise ValueError(f"Element count must be an integer: {value!r}") from exc
+        if count < 0:
+            raise ValueError(f"Element count must be nonnegative: {value!r}")
+        from src.utils.elements import canonicalize_element
+        element = canonicalize_element(element)
+        if element in result:
+            raise ValueError(f"Repeated element after canonicalization in strict total counts: {element!r}")
+        result[element] = count
+    return result
 
 
 def cmd_countcn(args: argparse.Namespace) -> int:
@@ -327,8 +363,11 @@ def cmd_import_to_model(args: argparse.Namespace) -> int:
         seeds=args.seeds,
         batch_size=args.batch_size or 1,
         enable_sqs=args.enable_sqs or False,
-        iterations=args.iterations or int(1e7),
+        iterations=getattr(args, "iterations", None),
         output_mode=args.output or "run",
+        sqs_engine=getattr(args, "sqs_engine", None),
+        nneigh=getattr(args, "nneigh", None),
+        compare_methods=getattr(args, "compare_methods", False),
     )
     logging.info(f"Import-to-model completed. Files: {len(results)}")
     return 0
@@ -627,7 +666,7 @@ def main() -> int:
         "-s",
         type=int,
         nargs="+",
-        help="Shuffle seeds (e.g., 1 2 3)",
+        help="Seeds for shuffle or SOF-SQS-v2 (e.g., 1 2 3)",
     )
     parser_modeling.add_argument(
         "--batch-size",
@@ -643,11 +682,38 @@ def main() -> int:
         help="Enable SQS generation (default: False)",
     )
     parser_modeling.add_argument(
+        "--sqs-engine",
+        choices=("v1", "v2"),
+        help=f"SQS engine (default: {DEFAULT_SQS_ENGINE}). Use v1 for legacy split outputs",
+    )
+    parser_modeling.add_argument(
         "--iterations",
         "-i",
         type=int,
-        default=1e7,
-        help="Number of iterations for sqsgenerator (default: 1e7)",
+        default=None,
+        help="Search budget; defaults to 1e7 for v1 and 20000 for v2",
+    )
+    parser_modeling.add_argument(
+        "--template",
+        type=str,
+        help="Optional SiteTemplate JSON for stable site mapping; otherwise derive geometry from the phase config",
+    )
+    parser_modeling.add_argument(
+        "--nneigh",
+        type=int,
+        nargs="+",
+        help="Cumulative directed-neighbor boundaries, e.g. 0 8 14; defaults are available for FCC/L12 and BCC/B2",
+    )
+    parser_modeling.add_argument(
+        "--strict-total-counts",
+        nargs="+",
+        metavar="ELEMENT=COUNT",
+        help="Require exact whole-cell counts during joint SOF integerization",
+    )
+    parser_modeling.add_argument(
+        "--compare-methods",
+        action="store_true",
+        help="Also generate ordinary SQS and SOF-shuffle controls with the same fixed S/R scoring references",
     )
     parser_modeling.set_defaults(func=cmd_modeling)
 
@@ -1016,7 +1082,7 @@ def main() -> int:
         "--outdir", type=str, default="output", help="Output directory"
     )
     parser_import.add_argument(
-        "--seeds", type=int, nargs="+", help="Shuffle seeds"
+        "--seeds", type=int, nargs="+", help="Seeds for shuffle or SOF-SQS-v2"
     )
     parser_import.add_argument(
         "--batch-size",
@@ -1032,11 +1098,22 @@ def main() -> int:
         help="Enable SQS generation",
     )
     parser_import.add_argument(
+        "--sqs-engine", choices=("v1", "v2"),
+        help=f"SQS engine (default: {DEFAULT_SQS_ENGINE}). Use v1 for legacy split outputs",
+    )
+    parser_import.add_argument(
         "--iterations",
         "-i",
         type=int,
-        default=int(1e7),
-        help="SQS iterations (default: 1e7)",
+        help="Search budget (defaults to 20000 for v2 or 1e7 for v1)",
+    )
+    parser_import.add_argument(
+        "--nneigh", type=int, nargs="+",
+        help="Cumulative directed-neighbor boundaries for SOF-SQS-v2",
+    )
+    parser_import.add_argument(
+        "--compare-methods", action="store_true",
+        help="Also generate ordinary SQS and SOF-shuffle controls for each imported state",
     )
     parser_import.set_defaults(func=cmd_import_to_model)
 

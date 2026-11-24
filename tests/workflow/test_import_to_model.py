@@ -99,6 +99,41 @@ def test_saved_config_can_be_used_for_modeling(tmp_path, cli, import_model, read
     }
 
 
+def test_import_save_config_preserves_inline_layout_as_usable_sof_input(tmp_path, cli, import_model, read_l12):
+    config = tmp_path / "prototype.toml"
+    config.write_text(
+        """# L12 prototype
+[FCC]
+cell = [3.774, 3.774, 3.774]
+1a.atoms = ["Al", [[0, 0, 0]]]
+1a.sofs = {Al = 1.0} # corner sites
+3c.atoms = ["Ti", [[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]]
+3c.sofs = {Ti = 1.0}
+""",
+        encoding="utf-8",
+    )
+    result = import_model("two.csv", "-t", 1000, "-o", "save-config", "--outdir", "saved")
+    assert result.returncode == 0, result.stderr
+    saved = tmp_path / "saved/config_1000K.toml"
+    assert "# corner sites" in saved.read_text()
+    result = cli("modeling", "--config", saved, "--phase", "fcc", "--factors", 2, 2, 2,
+                 "--enable-sqs", "--iterations", 100, "--seeds", 7, "--name", "from-inline")
+    assert result.returncode == 0, result.stderr
+    model = tmp_path / "output/from-inline/from-inline-sqs-v2-seed7.vasp"
+    assert _counts(model, read_l12) == {"1a": {"Ti": 8}, "3c": {"Al": 12, "Ti": 12}}
+
+
+def test_import_to_model_uses_v2_for_sqs_and_retains_temperature_identity(tmp_path, import_model, read_l12):
+    result = import_model("two.csv", "-t", 1000, 2000, "--enable-sqs", "--name", "sqs")
+    assert result.returncode == 0, result.stderr
+    for temperature, expected in ((1000, {"1a": {"Ti": 8}, "3c": {"Al": 12, "Ti": 12}}),
+                                  (2000, {"1a": {"Al": 8}, "3c": {"Al": 4, "Ti": 20}})):
+        name = f"sqs_{temperature}K"
+        folder = tmp_path / "output" / name
+        assert [item.name for item in folder.glob("*.vasp")] == [f"{name}-sqs-v2-seed7.vasp"]
+        assert _counts(folder / f"{name}-sqs-v2-seed7.vasp", read_l12) == expected
+
+
 def test_import_reports_missing_table_or_temperature(import_model):
     result = import_model("missing.csv", "-t", 1000)
     assert result.returncode != 0

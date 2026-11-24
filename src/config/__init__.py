@@ -102,6 +102,8 @@ DEFAULT_CONFIG = """# config.toml
 
 # Enable SQS for modeling
 # enable_sqs = false
+# sqs_engine = "v2"  # GUI and interactive modeling. Choose "v1" for legacy files.
+# iterations = 20000  # Omit for the selected engine's default budget.
 
 # CountCN cutoff multiplier
 # cutoff_mult = 1.05

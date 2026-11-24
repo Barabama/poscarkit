@@ -58,6 +58,7 @@ INFO_HELP = f"""
     <shuffle_seeds> ------ Seeds for shuffle when allocating atoms.
     <batch_size> --------- Batch size for modeling.
     <enable_sqs> --------- Enable SQS generation.
+    <sqs_engine> --------- v2 (default) or legacy split v1.
     <cutoff_mult> -------- Multiplier for cutoff distance.
     <by_ase> ------------- Use ASE to CountCN and make supercell.
     <separate_key> ------- Key for separating POSCAR file.
@@ -115,6 +116,8 @@ class Config(TypedDict, total=False):
     shuffle_seeds: list[int | None]
     batch_size: int
     enable_sqs: bool
+    sqs_engine: str
+    iterations: int
     cutoff_mult: float
     by_ase: bool
     separate_key: str
@@ -308,7 +311,7 @@ class PoscarkitInteract:
             logging.error(f"{e}. Please try again.")
             return self._handle_miller()
 
-    def _handle_seeds(self, seeds: list[int | None] = [None]) -> list[int | None]:
+    def _handle_seeds(self, seeds: list[int | None] | None = None) -> list[int | None]:
         """
         Check shuffle seeds.
         Args:
@@ -336,7 +339,6 @@ class PoscarkitInteract:
         seeds = self._handle_seeds()
         batch_size = self.config.get("batch_size", 1)
         enable_sqs = self.config.get("enable_sqs", False)
-        interations = self.config.get("iterations", 1e7)
 
         results = run_modeling(
             name=name,
@@ -347,7 +349,9 @@ class PoscarkitInteract:
             shuffle_seeds=seeds,
             batch_size=batch_size,
             enable_sqs=enable_sqs,
-            iterations=interations,
+            iterations=self.config.get("iterations"),
+            sqs_engine=self.config.get("sqs_engine") if enable_sqs else None,
+            phase_name=self.config.get("phase"),
         )
         return results
 
@@ -514,6 +518,7 @@ class PoscarkitInteract:
         action = input("Run, save-config, or print? (r/s/p)\n> ").strip().lower()
         mode = {"s": "save-config", "p": "print"}.get(action, "run")
 
+        enable_sqs = self.config.get("enable_sqs", False)
         results = run_wf(
             csv_path=str(csv_path),
             config_path=str(WORKDIR / "config.toml"),
@@ -525,7 +530,9 @@ class PoscarkitInteract:
             factors=self._handle_factors(),
             seeds=self._handle_seeds(),
             batch_size=self.config.get("batch_size", 1),
-            enable_sqs=self.config.get("enable_sqs", False),
+            enable_sqs=enable_sqs,
+            iterations=self.config.get("iterations"),
+            sqs_engine=self.config.get("sqs_engine") if enable_sqs else None,
             output_mode=mode,
         )
         print(f"Import-to-model completed. Files: {len(results)}")

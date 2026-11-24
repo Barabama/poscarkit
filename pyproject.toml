@@ -33,18 +33,18 @@ dependencies = [
     "ase==3.26.0",
     "seaborn==0.13.2",
     "sqsgenerator==0.5.4",
+    "pymatgen>=2025.6.14",
+    "spglib>=2.5",
+    "tomlkit>=0.13.3",
 ]
 
 [project.scripts]
 poscarkit = "src.cli.poscarkit:main"
 
 [project.optional-dependencies]
-infer = [
-    "pymatgen>=2025.6.14",
-]
+infer = []  # Compatibility alias. POSCAR I/O now ships with the base install.
 dev = [
     "pytest>=7.4",
-    "pymatgen>=2025.6.14",
     "Pillow>=10.0",
 ]
 

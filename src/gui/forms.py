@@ -97,6 +97,24 @@ def _combo(parent, label, values, cfg, key, default=""):
     return cb, var
 
 
+def _sqs_fields(parent, cfg):
+    from src.workflow.modeling import DEFAULT_SQS_ENGINE
+
+    enabled = _checkbox(parent, "Enable SQS", cfg.get("enable_sqs", False))
+    _, engine = _combo(parent, "SQS engine", ("v2", "v1"), cfg, "sqs_engine", DEFAULT_SQS_ENGINE)
+    iterations = _entry(parent, "SQS iterations", cfg, "iterations")
+    return enabled, engine, iterations
+
+
+def _sqs_iterations(value):
+    if not value.strip():
+        return None
+    number = float(value)
+    if not number.is_integer() or number <= 0:
+        raise ValueError("SQS iterations must be a positive integer")
+    return int(number)
+
+
 def _int_entries(parent, label, count, cfg, key, defaults):
     """Row of N integer entries."""
     f = tk.Frame(parent)
@@ -255,44 +273,11 @@ def _link_ase_pbc(ase_var: tk.BooleanVar, pbc_var: tk.BooleanVar):
 
 
 def _write_sofs_to_config(cfg_path, phase, sofs_by_site):
-    """Write edited SOFs into config.toml sections like [PHASE.SITE.sofs]."""
-    import re
-    phase_upper = phase.upper()
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+    """Save the edited site occupancies in the GUI's source configuration."""
+    from src.config.sof import write_sofs
 
-    # Build map: section_header -> {elem: value, ...}
-    wanted = {f"{phase_upper}.{site}.sofs": sofs
-              for site, sofs in sofs_by_site.items()}
-
-    new_lines = []
-    skip_section = False
-    seen = set()
-    for i, line in enumerate(lines):
-        m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
-        if m:
-            section = m.group(1).strip()
-            skip_section = section in wanted
-            if skip_section:
-                new_lines.append(line)
-                for elem, val in sorted(wanted[section].items()):
-                    new_lines.append(f"{elem} = {val:.6g}\n")
-                new_lines.append("\n")
-                seen.add(section)
-                continue
-        if skip_section and line.strip() and not line.strip().startswith("#"):
-            continue
-        new_lines.append(line)
-
-    # Append any section not yet written
-    for section, sofs in wanted.items():
-        if section not in seen:
-            new_lines.append(f"\n[{section}]\n")
-            for elem, val in sorted(sofs.items()):
-                new_lines.append(f"{elem} = {val:.6g}\n")
-
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+    path = Path(cfg_path)
+    write_sofs(path, path, phase, sofs_by_site)
 
 
 # ------------------------------------------------------------------ #
@@ -337,8 +322,7 @@ def modeling_form(parent, cfg: dict):
                                 "supercell_factors", (3, 3, 3))
     seeds_var = _entry(parent, "Seeds (space-sep)", cfg, "shuffle_seeds", "")
     batch_var = _entry(parent, "Batch size", cfg, "batch_size", "1")
-    sqs_var = _checkbox(parent, "Enable SQS", cfg.get("enable_sqs", False))
-    iter_var = _entry(parent, "SQS iterations", cfg, "iterations", "10000000")
+    sqs_var, sqs_engine_var, iter_var = _sqs_fields(parent, cfg)
 
     def get_args():
         sofs_by_site = _sof_collect()
@@ -356,7 +340,8 @@ def modeling_form(parent, cfg: dict):
             seeds=_parse_seeds(seeds_var.get()),
             batch_size=int(batch_var.get() or "1"),
             enable_sqs=sqs_var.get(),
-            iterations=int(float(iter_var.get() or "1e7")),
+            sqs_engine=sqs_engine_var.get() if sqs_var.get() else None,
+            iterations=_sqs_iterations(iter_var.get()),
         )
 
     # Trigger initial load if phase is pre-filled
@@ -396,8 +381,7 @@ def import_to_modeling_form(parent, cfg: dict):
                                 "supercell_factors", (3, 3, 3))
     seeds_var = _entry(parent, "Seeds (space-sep)", cfg, "shuffle_seeds", "")
     batch_var = _entry(parent, "Batch size", cfg, "batch_size", "1")
-    sqs_var = _checkbox(parent, "Enable SQS", cfg.get("enable_sqs", False))
-    iter_var = _entry(parent, "SQS iterations", cfg, "iterations", "10000000")
+    sqs_var, sqs_engine_var, iter_var = _sqs_fields(parent, cfg)
 
     def get_args():
         temps = _parse_temps(temps_var.get())
@@ -414,7 +398,8 @@ def import_to_modeling_form(parent, cfg: dict):
             seeds=_parse_seeds(seeds_var.get()),
             batch_size=int(batch_var.get() or "1"),
             enable_sqs=sqs_var.get(),
-            iterations=int(float(iter_var.get() or "1e7")),
+            sqs_engine=sqs_engine_var.get() if sqs_var.get() else None,
+            iterations=_sqs_iterations(iter_var.get()),
         )
 
     return get_args
@@ -679,8 +664,7 @@ def config_form(parent, cfg: dict):
                                 "supercell_factors", (3, 3, 3))
     seeds_var = _entry(parent, "Seeds (space-sep)", cfg, "shuffle_seeds", "")
     batch_var = _entry(parent, "Batch size", cfg, "batch_size", "1")
-    sqs_var = _checkbox(parent, "Enable SQS", cfg.get("enable_sqs", False))
-    iter_var = _entry(parent, "SQS iterations", cfg, "iterations", "10000000")
+    sqs_var, sqs_engine_var, iter_var = _sqs_fields(parent, cfg)
 
     tk.Label(parent, text="Analysis", font=("Arial", 10, "bold"),
              anchor="w").pack(fill=tk.X, pady=(10, 2))
@@ -711,7 +695,8 @@ def config_form(parent, cfg: dict):
             seeds=_parse_seeds(seeds_var.get()),
             batch_size=int(batch_var.get() or "1"),
             enable_sqs=sqs_var.get(),
-            iterations=int(float(iter_var.get() or "1e7")),
+            sqs_engine=sqs_engine_var.get(),
+            iterations=_sqs_iterations(iter_var.get()),
             cutoff_mult=float(mult_var.get() or "1.1"),
             parallel=int(par_var.get() or "2"),
             by_ase=ase_var.get(),

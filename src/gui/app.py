@@ -566,7 +566,7 @@ class PoscaKitGUI:
             "name": "name", "poscar": "poscar", "outdir": "outdir",
             "phase": "phase", "factors": "supercell_factors",
             "seeds": "shuffle_seeds", "batch_size": "batch_size",
-            "enable_sqs": "enable_sqs", "iterations": "iterations",
+            "enable_sqs": "enable_sqs", "sqs_engine": "sqs_engine", "iterations": "iterations",
             "cutoff_mult": "cutoff_mult", "parallel": "parallel",
             "by_ase": "by_ase", "pbc": "pbc",
             "slice_direction": "slice_direction",

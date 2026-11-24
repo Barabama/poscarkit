@@ -97,7 +97,7 @@ def _pair_error(structure, indices, nearest):
 
 
 def test_sqs_v1_preserves_shared_elements_and_reduces_visible_clustering(tmp_path, model, read_l12):
-    result = model("Al = 0.5\nTi = 0.5", "--enable-sqs", "--iterations", 2000, "--batch-size", 2)
+    result = model("Al = 0.5\nTi = 0.5", "--enable-sqs", "--sqs-engine", "v1", "--iterations", 2000, "--batch-size", 2)
     assert result.returncode == 0, result.stderr
     assignments, _ = _read_models(tmp_path / "output" / "l12", "sqsgen", 2, read_l12)
     for structure, geometry, occupancy in assignments:

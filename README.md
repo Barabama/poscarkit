@@ -78,6 +78,32 @@ poscarkit modeling --config config.toml --phase fcc --seeds 1 2 3
 poscarkit modeling --config config.toml --phase fcc --enable-sqs --batch-size 4
 ```
 
+#### SOF-SQS-v2 and matched controls · SOF-SQS-v2 与配对构型
+
+`--enable-sqs` uses SOF-SQS-v2. Site groups come from the prototype geometry, so two groups can contain the same element. v2 rounds group occupancies jointly, then searches by swapping occupations within each group. Its pair objective also measures edges that cross groups. The default search uses 20,000 swap proposals per seed.
+
+`--enable-sqs` 默认使用 SOF-SQS-v2。原型几何决定亚晶格归属，两组可以共用同一种元素。程序联合整数化后只在各组内部交换占位，同时优化组内和跨组的成对频率。每个种子默认尝试 20,000 次交换。输入支持 1–2 个位点组和 2–7 种目标元素。
+
+```bash
+poscarkit modeling --config config.toml --phase fcc --factors 2 2 4 \
+  --enable-sqs --seeds 11 23 37 --name compare --compare-methods
+```
+
+- Add `--compare-methods` to produce ordinary SQS and SOF-shuffle alongside v2 for the same cell and integer total counts. v2 and SOF-shuffle also share the per-group counts and starting shuffle for each seed. The ordinary `sqsgenerator` backend uses its own RNG and search objective.
+  加 `--compare-methods` 会输出普通 SQS、SOF-shuffle 和 v2，三组使用同一晶胞和总元素计数。v2 与 SOF-shuffle 还共享逐组计数和同一种子生成的初始排布。普通 SQS 由 `sqsgenerator` 用自己的随机流和目标搜索。
+- Use `--strict-total-counts Al=48 Ti=14 Zr=2` to require those integer totals when the chosen supercell and allowed species support them. Use `--template site-template.json` to retain explicit site IDs, origin and TDB sublattice mapping. `--nneigh` defines cumulative directed neighbors per center. Ideal FCC defaults to `0 12 18 42 54` and B2 to `0 8 14`. For a small cell, select fewer complete shells if periodic self images are reported.
+  `--strict-total-counts Al=48 Ti=14 Zr=2` 固定总计数，超胞容量和各组允许元素必须满足该请求。`--template site-template.json` 可保留显式位点编号、原点和 TDB 亚晶格映射。`--nneigh` 指定每个中心的累计有向近邻数。理想 FCC 默认 `0 12 18 42 54`，B2 默认 `0 8 14`。小胞遇到周期自像时可减少完整壳层或扩大超胞。
+- Each run writes full-cell `*-sqs-v2-seed*.vasp`, a site template and a JSON manifest under `outdir/name`. The manifest contains readback counts, seeds, score units, runtime and the number of distinct configurations under symmetries that preserve the template groups. All atoms in the comparison POSCARs are free. To preserve results, use a new name or output directory for another run.
+  在 `outdir/name` 下写出整胞 POSCAR、模板和 JSON 清单。清单记录回读计数、种子、分数单位、耗时以及按保持亚晶格标签的对称操作去重后的构型数。对照构型的所有原子均可移动。再次运行时用新的名称或输出目录以保留已有产物。
+
+The score is a pair-frequency RMSE in percentage points. `S` fixes the integer composition of each group, and `R` fixes only the total composition. Both are finite-cell references. Pairs at distinct sites drawn from a fixed population use sampling without replacement. Scores are available for the full cell, the labelled groups, and the within-group and cross-group parts separately.
+
+分数是成对频率的均方根误差，单位为百分点。有限胞参考 `S` 固定各组整数计数，`R` 只固定整胞计数。同一固定总体中的不同位点按无放回抽样处理。清单分别报告整胞、分组、组内和跨组误差。
+
+For the legacy split outputs `*-sqsgen*.vasp` and `*-sof-integers.csv`, select `--enable-sqs --sqs-engine v1`. The GUI exposes the same engine choice, and the interactive menu reads `sqs_engine = "v1"` from its TOML config. Use v1 for scripts that consume the old paths or need legacy site-group layouts. The v1 source is archived at Git revision `05c348f`.
+
+旧脚本若依赖 `*-sqsgen*.vasp`、`*-sof-integers.csv` 或 v1 支持的位点组布局，可指定 `--enable-sqs --sqs-engine v1`。GUI 可选引擎，交互菜单从 TOML 读取 `sqs_engine = "v1"`。Git 版本 `05c348f` 保存了旧实现。
+
 ### Count CN · 配位数统计
 
 ```bash
@@ -112,6 +138,7 @@ poscarkit thermo --data sof_data.xlsx --tdb database.TDB --name my_thermo --outd
 ```bash
 poscarkit import-to-model --csv tc_exps.csv --phase fcc -t 473 873 1273
 poscarkit import-to-model --csv pandat-data.csv --phase fcc -t 873 -o print
+poscarkit import-to-model --csv sof_data.csv --config config.toml --phase fcc -t 973 --enable-sqs
 ```
 
 With `-o print`, one temperature returns a JSON object; multiple temperatures return one JSON array in request order.
@@ -119,11 +146,10 @@ With `-o print`, one temperature returns a JSON object; multiple temperatures re
 
 ### Infer SOFs · 从结构反推占位
 
-Install the optional POSCAR/CONTCAR reader from the repository root and supply a versioned site template. Give the origin as a fractional offset of the expanded cell and record the crystallographic choice in `origin_convention`.
-在仓库根目录安装可选的 POSCAR/CONTCAR 读取依赖，并提供带版本号的位点模板。原点用扩胞后的分数坐标偏移表示，在 `origin_convention` 中记录所用的晶体学约定，例如 B2 的哪类位点作为原点。
+Provide a versioned site template. Give the origin as a fractional offset of the expanded cell and record the crystallographic choice in `origin_convention`. POSCAR/CONTCAR file I/O ships with the base install.
+提供带版本号的位点模板。原点用扩胞后的分数坐标偏移表示，在 `origin_convention` 中记录所用的晶体学约定，例如 B2 的哪类位点作为原点。基础安装已包含 POSCAR/CONTCAR 文件读写依赖。
 
 ```bash
-python -m pip install -e '.[infer]'
 poscarkit sof-infer --input CONTCAR --template site-template.json --target target-sof.json
 ```
 
@@ -311,8 +337,8 @@ python -m pytest tests/ -ra --tb=short          # same collection as release CI 
 python -m pytest tests/modeling/test_supercell.py -q
 ```
 
-The test extra includes pymatgen for independent POSCAR validation. Tk GUI tests require a working display.
-测试依赖中的 pymatgen 用于独立校验 POSCAR；Tk 图形界面测试需要可用的显示环境。
+The structure tests use pymatgen to read back POSCAR files. Tk GUI tests require a working display or Xvfb.
+结构测试通过 pymatgen 回读 POSCAR。Tk 图形界面测试需要可用的显示环境，也可以使用 Xvfb。
 
 ---
 
