@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 # src.gui.app imports tkinter at module scope, so even the pure-logic tests
-# below cannot run where tkinter is absent (e.g. Linux CI without python3-tk).
-# Skip the whole module rather than fail.
+# below need tkinter importable. Individual classes are skipped instead of the
+# whole module so pytest always collects them (no import-time skip).
 try:
     import tkinter as tk
     _HAS_TKINTER = True
@@ -18,15 +18,17 @@ except ImportError:
     tk = None
     _HAS_TKINTER = False
 
-if not _HAS_TKINTER:
-    raise unittest.SkipTest("tkinter is not installed")
-
-try:
-    _probe_root = tk.Tk()
-    _probe_root.withdraw()
-    _probe_root.destroy()
-except Exception as exc:
-    raise unittest.SkipTest(f"Tk runtime unavailable: {exc}") from exc
+_HAS_TK = False
+_TK_REASON = "tkinter is not installed"
+if _HAS_TKINTER:
+    try:
+        _probe_root = tk.Tk()
+        _probe_root.withdraw()
+        _probe_root.destroy()
+        _HAS_TK = True
+        _TK_REASON = "Tk runtime available"
+    except Exception as exc:
+        _TK_REASON = f"Tk runtime unavailable: {exc}"
 
 
 # ================================================================== #
@@ -34,46 +36,53 @@ except Exception as exc:
 # ================================================================== #
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestTomlValue(unittest.TestCase):
     def setUp(self):
         from src.gui.app import _toml_value
         self.f = _toml_value
 
-    def test_bool_true(self):
-        self.assertEqual(self.f(True), "true")
+    def test_scalars_render_as_valid_toml(self):
+        """Values saved from the GUI must reload as the same TOML types."""
+        import tomllib
 
-    def test_bool_false(self):
-        self.assertEqual(self.f(False), "false")
+        rendered = {
+            "flag": self.f(True),
+            "off": self.f(False),
+            "count": self.f(42),
+            "ratio": self.f(3.14),
+            "label": self.f("hello"),
+            "empty": self.f(""),
+        }
+        parsed = tomllib.loads(
+            "\n".join(f"{key} = {value}" for key, value in rendered.items())
+        )
+        self.assertEqual(parsed, {
+            "flag": True, "off": False, "count": 42,
+            "ratio": 3.14, "label": "hello", "empty": "",
+        })
 
-    def test_int(self):
-        self.assertEqual(self.f(42), "42")
+    def test_lists_render_as_valid_toml(self):
+        import tomllib
 
-    def test_float(self):
-        self.assertEqual(self.f(3.14), "3.14")
-
-    def test_string(self):
-        self.assertEqual(self.f("hello"), '"hello"')
-
-    def test_empty_string(self):
-        self.assertEqual(self.f(""), '""')
-
-    def test_list_of_ints(self):
-        self.assertEqual(self.f([1, 2, 3]), "[1, 2, 3]")
-
-    def test_list_of_strings(self):
-        self.assertEqual(self.f(["a", "b"]), '["a", "b"]')
-
-    def test_list_of_bools(self):
-        self.assertEqual(self.f([True, False]), "[true, false]")
-
-    def test_list_mixed(self):
-        result = self.f([3, "x", True])
-        self.assertEqual(result, '[3, "x", true]')
-
-    def test_empty_list(self):
-        self.assertEqual(self.f([]), "[]")
+        rendered = {
+            "ints": self.f([1, 2, 3]),
+            "strings": self.f(["a", "b"]),
+            "bools": self.f([True, False]),
+            "mixed": self.f([3, "x", True]),
+            "empty": self.f([]),
+        }
+        parsed = tomllib.loads(
+            "\n".join(f"{key} = {value}" for key, value in rendered.items())
+        )
+        self.assertEqual(parsed["ints"], [1, 2, 3])
+        self.assertEqual(parsed["strings"], ["a", "b"])
+        self.assertEqual(parsed["bools"], [True, False])
+        self.assertEqual(parsed["mixed"], [3, "x", True])
+        self.assertEqual(parsed["empty"], [])
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestColorForName(unittest.TestCase):
     def setUp(self):
         from src.gui.app import _color_for_name
@@ -87,65 +96,48 @@ class TestColorForName(unittest.TestCase):
         self.assertEqual(self.f("NonExistent"), "#34495E")
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestParseTemps(unittest.TestCase):
     def setUp(self):
         from src.gui.forms import _parse_temps
         self.f = _parse_temps
 
-    def test_empty(self):
+    def test_empty_input(self):
         self.assertEqual(self.f(""), [])
         self.assertEqual(self.f("   "), [])
 
-    def test_space_separated(self):
-        self.assertEqual(self.f("300 600 900"), [300.0, 600.0, 900.0])
-
-    def test_comma_separated(self):
-        self.assertEqual(self.f("300,600,900"), [300.0, 600.0, 900.0])
-
-    def test_chinese_comma(self):
-        self.assertEqual(self.f("300，600，900"), [300.0, 600.0, 900.0])
-
-    def test_semicolon(self):
-        self.assertEqual(self.f("300;600;900"), [300.0, 600.0, 900.0])
-
-    def test_k_suffix(self):
+    def test_separators_and_k_suffix(self):
+        """Users paste space, comma, Chinese comma, semicolon and K suffixes."""
+        for text in ("300 600 900", "300,600,900", "300，600，900", "300;600;900"):
+            with self.subTest(text=text):
+                self.assertEqual(self.f(text), [300.0, 600.0, 900.0])
         self.assertEqual(self.f("300K 600k 900"), [300.0, 600.0, 900.0])
-
-    def test_mixed_separators(self):
         self.assertEqual(self.f("300K,600；900、1200"), [300.0, 600.0, 900.0, 1200.0])
 
     def test_float_values(self):
         self.assertEqual(self.f("298.15 773.15"), [298.15, 773.15])
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestParseSeeds(unittest.TestCase):
     def setUp(self):
         from src.gui.forms import _parse_seeds
         self.f = _parse_seeds
 
-    def test_empty(self):
+    def test_empty_input(self):
         self.assertIsNone(self.f(""))
         self.assertIsNone(self.f("   "))
 
-    def test_space_separated(self):
-        self.assertEqual(self.f("42 123 7"), [42, 123, 7])
-
-    def test_comma_separated(self):
-        self.assertEqual(self.f("42,123,7"), [42, 123, 7])
-
-    def test_chinese_comma(self):
-        self.assertEqual(self.f("42，123，7"), [42, 123, 7])
-
-    def test_semicolon(self):
+    def test_separators(self):
+        for text in ("42 123 7", "42,123,7", "42，123，7"):
+            with self.subTest(text=text):
+                self.assertEqual(self.f(text), [42, 123, 7])
         self.assertEqual(self.f("42;123"), [42, 123])
-
-    def test_single_value(self):
         self.assertEqual(self.f("42"), [42])
-
-    def test_mixed_separators(self):
         self.assertEqual(self.f("42,123 7；99"), [42, 123, 7, 99])
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestWriteSofsToConfig(unittest.TestCase):
     def setUp(self):
         from src.gui.forms import _write_sofs_to_config
@@ -187,6 +179,7 @@ class TestWriteSofsToConfig(unittest.TestCase):
         self.assertIn("[BCC]", content)
 
 
+@unittest.skipUnless(_HAS_TKINTER, "tkinter is not installed")
 class TestSaveToConfig(unittest.TestCase):
     """Test the file-writing logic of _save_to_config."""
 
@@ -315,18 +308,7 @@ class TestSaveToConfig(unittest.TestCase):
 #  Widget integration tests — require Tk display                     #
 # ================================================================== #
 
-_HAS_TK = True
-
-try:
-    _test_root = tk.Tk()
-    _test_root.withdraw()
-    _test_root.destroy()
-    _HAS_TK = True
-except Exception:
-    _HAS_TK = False
-
-
-@unittest.skipUnless(_HAS_TK, "No display available for Tk tests")
+@unittest.skipUnless(_HAS_TK, _TK_REASON)
 class TestFormWidgets(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -390,7 +372,7 @@ class TestFormWidgets(unittest.TestCase):
         self.assertEqual([v.get() for v in vars_], ["2", "4", "6"])
 
 
-@unittest.skipUnless(_HAS_TK, "No display available for Tk tests")
+@unittest.skipUnless(_HAS_TK, _TK_REASON)
 class TestFormBuilders(unittest.TestCase):
     """Test that form builders produce valid get_args() callables."""
 
@@ -468,7 +450,7 @@ class TestFormBuilders(unittest.TestCase):
         self.assertTrue(hasattr(obj, attr), f"Missing attribute: {attr}")
 
 
-@unittest.skipUnless(_HAS_TK, "No display available for Tk tests")
+@unittest.skipUnless(_HAS_TK, _TK_REASON)
 class TestLoadConfig(unittest.TestCase):
     """Test PoscaKitGUI._load_config behavior."""
 

@@ -22,8 +22,41 @@ from src.config import VERSION, CONTACT, DEVELOPER, normalize_config_keys
 WORKDIR = Path.cwd()
 
 
+def _print_safe(text: str) -> None:
+    """Print text without failing on legacy consoles (e.g. Windows GBK).
+
+    Chinese/Windows terminals often cannot encode characters such as the
+    copyright sign.  Unencodable characters are replaced instead of raising
+    ``UnicodeEncodeError`` and aborting the command with a traceback.
+    """
+    stream = sys.stdout
+    try:
+        text.encode(stream.encoding or "utf-8")
+    except (LookupError, UnicodeEncodeError):
+        try:
+            stream.flush()
+            stream.buffer.write(text.encode(stream.encoding or "utf-8", "replace"))
+            stream.flush()
+            return
+        except (AttributeError, OSError):
+            text = text.encode("ascii", "replace").decode("ascii")
+    print(text)
+
+
+def _tolerate_unencodable_output() -> None:
+    """Never let console encoding abort a command with a traceback."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def cmd_help(args: argparse.Namespace) -> int:
-    print(
+    _print_safe(
         f"""
 ================================== POSCARKIT ==================================
 {DEVELOPER}
@@ -594,6 +627,7 @@ def cmd_sro(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    _tolerate_unencodable_output()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s[%(levelname)s]%(message)s",

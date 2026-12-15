@@ -98,98 +98,64 @@ class TestCLI(unittest.TestCase):
             self.assertIn("supercell", output)
             self.assertIn("EXAMPLES", output)
 
-    def test_cmd_supercell(self):
-        """Test supercell command."""
+    def test_help_survives_legacy_console_encoding(self):
+        """A GBK console cannot encode '©'; help must still exit 0."""
+        buffer = io.BytesIO()
+        legacy = io.TextIOWrapper(buffer, encoding="gbk", errors="strict")
+        try:
+            with patch("sys.stdout", legacy):
+                self.assertEqual(cmd_help(argparse.Namespace()), 0)
+        finally:
+            legacy.detach()
+        self.assertIn(b"POSCARKIT", buffer.getvalue())
+
+    def test_main_does_not_fail_on_unencodable_streams(self):
+        """main() downgrades strict console encodings before printing help."""
+        buffer = io.BytesIO()
+        legacy = io.TextIOWrapper(buffer, encoding="gbk", errors="strict")
+        try:
+            with patch("sys.stdout", legacy):
+                with patch("sys.argv", ["poscarkit", "help"]):
+                    self.assertEqual(main(), 0)
+        finally:
+            legacy.detach()
+        self.assertIn(b"POSCARKIT", buffer.getvalue())
+
+    def test_cmd_supercell_both_backends(self):
+        """Both the native and ASE backends write the same named supercell."""
+        for by_ase in (False, True):
+            with self.subTest(by_ase=by_ase):
+                outdir = self.test_dir / f"output-supercell-{by_ase}"
+                args = argparse.Namespace(
+                    poscar=str(self.poscar_file), outdir=str(outdir),
+                    factors=[2, 2, 2], by_ase=by_ase,
+                )
+                cmd_supercell(args)
+                self.assertTrue((outdir / "Au1Cu3-supercell-2x2x2.vasp").exists())
+
+    def test_cmd_modeling_writes_supercell_and_one_file_per_seed(self):
+        """Each requested seed adds one shuffled POSCAR next to the supercell."""
         outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscar=str(self.poscar_file), outdir=str(outdir), factors=[2, 2, 2], by_ase=False
-        )
-
-        cmd_supercell(args)
-
-        expected_file = outdir / "Au1Cu3-supercell-2x2x2.vasp"
-        self.assertTrue(
-            expected_file.exists(), f"Supercell file {expected_file} should be created"
-        )
-
-    def test_cmd_supercell_with_ase(self):
-        """Test supercell command with ASE."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscar=str(self.poscar_file), outdir=str(outdir), factors=[2, 2, 2], by_ase=True
-        )
-
-        cmd_supercell(args)
-
-        expected_file = outdir / "Au1Cu3-supercell-2x2x2.vasp"
-        self.assertTrue(
-            expected_file.exists(), f"Supercell file {expected_file} should be created with ASE"
-        )
-
-    def test_cmd_supercell_invalid_poscar(self):
-        """Test supercell command with invalid POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscar=str(self.test_dir / "nonexistent.vasp"),
-            outdir=str(outdir),
-            factors=[2, 2, 2],
-            by_ase=False,
-        )
-
-        exit_code = cmd_supercell(args)
-        self.assertEqual(exit_code, 1)
-
-    def test_cmd_modeling(self):
-        """Test modeling command."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_modeling",
-            poscar=str(self.poscar_file),
-            outdir=str(outdir),
-            factors=[2, 2, 2],
-            phase=None,
-            config=None,
-            seeds=[42],
-            batch_size=1,
-            enable_sqs=False,
-            iterations=10000000,
-        )
-
-        cmd_modeling(args)
-
-        expected_dir = outdir / "test_modeling"
-        self.assertTrue(
-            expected_dir.exists(), f"Modeling directory {expected_dir} should be created"
-        )
-
-        vasp_files = list(expected_dir.glob("*.vasp"))
-        self.assertGreater(len(vasp_files), 0, "At least one VASP file should be generated")
-
-    def test_cmd_modeling_with_seeds(self):
-        """Test modeling command with multiple seeds."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_modeling_seeds",
-            poscar=str(self.poscar_file),
-            outdir=str(outdir),
-            factors=[2, 2, 2],
-            phase=None,
-            config=None,
-            seeds=[1, 2, 3],
-            batch_size=1,
-            enable_sqs=False,
-            iterations=10000000,
-        )
-
-        cmd_modeling(args)
-
-        expected_dir = outdir / "test_modeling_seeds"
-        self.assertTrue(
-            expected_dir.exists(), f"Modeling directory {expected_dir} should be created"
-        )
-
-        vasp_files = list(expected_dir.glob("*.vasp"))
-        self.assertGreater(len(vasp_files), 0, "At least one VASP file should be generated")
+        for seeds in ([42], [1, 2, 3]):
+            with self.subTest(seeds=seeds):
+                name = f"test_modeling_{len(seeds)}"
+                args = argparse.Namespace(
+                    name=name,
+                    poscar=str(self.poscar_file),
+                    outdir=str(outdir),
+                    factors=[2, 2, 2],
+                    phase=None,
+                    config=None,
+                    seeds=seeds,
+                    batch_size=1,
+                    enable_sqs=False,
+                    iterations=10000000,
+                )
+                cmd_modeling(args)
+                files = {path.name for path in (outdir / name).glob("*.vasp")}
+                self.assertIn("Au1Cu3-supercell-2x2x2.vasp", files)
+                for index in range(1, len(seeds) + 1):
+                    self.assertIn(f"{name}-shuffle{index}.vasp", files)
 
     def test_cmd_modeling_missing_poscar_and_config(self):
         """Test modeling command with missing POSCAR and config."""
@@ -229,22 +195,16 @@ class TestCLI(unittest.TestCase):
         exit_code = cmd_modeling(args)
         self.assertEqual(exit_code, 1)
 
-    @patch("sys.argv", ["poscarkit", "help"])
-    def test_main_help_command(self):
-        """Test main function with help command."""
-        with patch("sys.stdout", new=io.StringIO()) as fake_out:
-            main()
-            output = fake_out.getvalue()
-            self.assertIn("POSCARKIT", output)
-
-    @patch("sys.argv", ["poscarkit"])
-    def test_main_no_command(self):
-        """Test main function with no command."""
-        with patch("sys.stdout", new=io.StringIO()) as fake_out:
-            exit_code = main()
-            self.assertEqual(exit_code, 0)
-            output = fake_out.getvalue()
-            self.assertIn("usage:", output)
+    def test_main_dispatch(self):
+        """`poscarkit help` prints help and a bare `poscarkit` prints usage."""
+        with patch("sys.argv", ["poscarkit", "help"]):
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                self.assertEqual(main(), 0)
+                self.assertIn("POSCARKIT", fake_out.getvalue())
+        with patch("sys.argv", ["poscarkit"]):
+            with patch("sys.stdout", new=io.StringIO()) as fake_out:
+                self.assertEqual(main(), 0)
+                self.assertIn("usage:", fake_out.getvalue())
 
     def test_cmd_compare_identical(self):
         """Test compare command with identical structures."""
@@ -257,24 +217,6 @@ class TestCLI(unittest.TestCase):
         args = argparse.Namespace(poscar1=str(self.poscar_file), poscar2=str(self.poscar_file2))
 
         cmd_compare(args)
-
-    def test_cmd_compare_invalid_poscar1(self):
-        """Test compare command with invalid first POSCAR file."""
-        args = argparse.Namespace(
-            poscar1=str(self.test_dir / "nonexistent1.vasp"), poscar2=str(self.poscar_file)
-        )
-
-        exit_code = cmd_compare(args)
-        self.assertEqual(exit_code, 1)
-
-    def test_cmd_compare_invalid_poscar2(self):
-        """Test compare command with invalid second POSCAR file."""
-        args = argparse.Namespace(
-            poscar1=str(self.poscar_file), poscar2=str(self.test_dir / "nonexistent2.vasp")
-        )
-
-        exit_code = cmd_compare(args)
-        self.assertEqual(exit_code, 1)
 
     def test_cmd_merge(self):
         """Test merge command."""
@@ -289,28 +231,6 @@ class TestCLI(unittest.TestCase):
         self.assertTrue(
             expected_file.exists(), f"Merged file {expected_file} should be created"
         )
-
-    def test_cmd_merge_invalid_poscar1(self):
-        """Test merge command with invalid first POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscars=[str(self.test_dir / "nonexistent1.vasp"), str(self.poscar_file)],
-            outdir=str(outdir),
-        )
-
-        exit_code = cmd_merge(args)
-        self.assertEqual(exit_code, 1)
-
-    def test_cmd_merge_invalid_poscar2(self):
-        """Test merge command with invalid second POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscars=[str(self.poscar_file), str(self.test_dir / "nonexistent2.vasp")],
-            outdir=str(outdir),
-        )
-
-        exit_code = cmd_merge(args)
-        self.assertEqual(exit_code, 1)
 
     def test_cmd_separate_by_note(self):
         """Test separate command by note."""
@@ -338,80 +258,59 @@ class TestCLI(unittest.TestCase):
         self.assertTrue(au_file.exists(), f"Group file {au_file} should be created")
         self.assertTrue(cu_file.exists(), f"Group file {cu_file} should be created")
 
-    def test_cmd_separate_invalid_poscar(self):
-        """Test separate command with invalid POSCAR file."""
+    def test_missing_poscar_reports_failure_without_traceback(self):
+        """Every file-based command returns 1 with a readable error on a bad path."""
         outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            poscar=str(self.test_dir / "nonexistent.vasp"), key="note", outdir=str(outdir)
-        )
-
-        exit_code = cmd_separate(args)
-        self.assertEqual(exit_code, 1)
+        missing = str(self.test_dir / "nonexistent.vasp")
+        cases = {
+            "supercell": (cmd_supercell, argparse.Namespace(
+                poscar=missing, outdir=str(outdir), factors=[2, 2, 2], by_ase=False)),
+            "compare-first": (cmd_compare, argparse.Namespace(
+                poscar1=missing, poscar2=str(self.poscar_file))),
+            "compare-second": (cmd_compare, argparse.Namespace(
+                poscar1=str(self.poscar_file), poscar2=missing)),
+            "merge-first": (cmd_merge, argparse.Namespace(
+                poscars=[missing, str(self.poscar_file)], outdir=str(outdir))),
+            "merge-second": (cmd_merge, argparse.Namespace(
+                poscars=[str(self.poscar_file), missing], outdir=str(outdir))),
+            "separate": (cmd_separate, argparse.Namespace(
+                poscar=missing, key="note", outdir=str(outdir))),
+            "countcn": (cmd_countcn, argparse.Namespace(
+                name="bad", poscar=missing, outdir=str(outdir),
+                cutoff_mult=1.1, parallel=2, by_ase=False, pbc=False)),
+            "slice": (cmd_slice, argparse.Namespace(
+                name="bad", poscar=missing, outdir=str(outdir),
+                miller_index=[1, 1, 1])),
+            "slice-to-countcn": (cmd_slice_to_countcn, argparse.Namespace(
+                name="bad", poscar=missing, outdir=str(outdir),
+                miller_index=[0, 0, 1], pbc=False, by_ase=False)),
+        }
+        for label, (command, args) in cases.items():
+            with self.subTest(command=label):
+                with self.assertLogs(level="ERROR") as logs:
+                    self.assertEqual(command(args), 1)
+                self.assertIn("POSCAR file not found", "\n".join(logs.output))
 
     # ------------------------------------------------------------------ #
     #  Count CN                                                          #
     # ------------------------------------------------------------------ #
 
-    def test_cmd_countcn(self):
-        """Test countcn command with KDTree backend."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_countcn",
-            poscar=str(self.poscar_file),
-            outdir=str(outdir),
-            cutoff_mult=1.1,
-            parallel=2,
-            by_ase=False,
-            pbc=False,
-        )
-        cmd_countcn(args)
-        self.assertTrue(outdir.exists())
-        self.assertGreater(len(list(outdir.rglob("*.csv"))), 0)
-
-    def test_cmd_countcn_ase(self):
-        """Test countcn command with ASE backend."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_countcn_ase",
-            poscar=str(self.poscar_file),
-            outdir=str(outdir),
-            cutoff_mult=1.1,
-            parallel=2,
-            by_ase=True,
-            pbc=False,
-        )
-        cmd_countcn(args)
-        self.assertTrue(outdir.exists())
-
-    def test_cmd_countcn_pbc(self):
-        """Test countcn command with PBC enabled."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_countcn_pbc",
-            poscar=str(self.poscar_file),
-            outdir=str(outdir),
-            cutoff_mult=1.1,
-            parallel=2,
-            by_ase=False,
-            pbc=True,
-        )
-        cmd_countcn(args)
-        self.assertTrue(outdir.exists())
-
-    def test_cmd_countcn_invalid_poscar(self):
-        """Test countcn command with invalid POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_countcn",
-            poscar=str(self.test_dir / "nonexistent.vasp"),
-            outdir=str(outdir),
-            cutoff_mult=1.1,
-            parallel=2,
-            by_ase=False,
-            pbc=False,
-        )
-        exit_code = cmd_countcn(args)
-        self.assertEqual(exit_code, 1)
+    def test_cmd_countcn_backends_write_tables(self):
+        """KDTree/ASE and PBC on/off all write CSV tables."""
+        for by_ase, pbc in ((False, False), (True, False), (False, True)):
+            with self.subTest(by_ase=by_ase, pbc=pbc):
+                outdir = self.test_dir / f"output-countcn-{by_ase}-{pbc}"
+                args = argparse.Namespace(
+                    name="test_countcn",
+                    poscar=str(self.poscar_file),
+                    outdir=str(outdir),
+                    cutoff_mult=1.1,
+                    parallel=2,
+                    by_ase=by_ase,
+                    pbc=pbc,
+                )
+                cmd_countcn(args)
+                self.assertGreater(len(list(outdir.rglob("*.csv"))), 0)
 
     # ------------------------------------------------------------------ #
     #  Slice                                                             #
@@ -430,18 +329,6 @@ class TestCLI(unittest.TestCase):
         self.assertTrue(outdir.exists())
         self.assertGreater(len(list(outdir.rglob("*.vasp"))), 0)
 
-    def test_cmd_slice_invalid_poscar(self):
-        """Test slice command with invalid POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_slice",
-            poscar=str(self.test_dir / "nonexistent.vasp"),
-            outdir=str(outdir),
-            miller_index=[1, 1, 1],
-        )
-        exit_code = cmd_slice(args)
-        self.assertEqual(exit_code, 1)
-
     # ------------------------------------------------------------------ #
     #  Slice to CountCN                                                  #
     # ------------------------------------------------------------------ #
@@ -459,20 +346,6 @@ class TestCLI(unittest.TestCase):
         )
         cmd_slice_to_countcn(args)
         self.assertTrue(outdir.exists())
-
-    def test_cmd_slice_to_countcn_invalid_poscar(self):
-        """Test slice-to-countcn command with invalid POSCAR file."""
-        outdir = self.test_dir / "output"
-        args = argparse.Namespace(
-            name="test_slice_to_countcn",
-            poscar=str(self.test_dir / "nonexistent.vasp"),
-            outdir=str(outdir),
-            miller_index=[0, 0, 1],
-            pbc=False,
-            by_ase=False,
-        )
-        exit_code = cmd_slice_to_countcn(args)
-        self.assertEqual(exit_code, 1)
 
     # ------------------------------------------------------------------ #
     #  Surface                                                           #
