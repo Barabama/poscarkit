@@ -22,8 +22,8 @@ every directory importable. Never add an import-time `skip` that hides a module 
 ## Entry points
 
 - `main.py` — dispatches to **CLI mode** (when `sys.argv` has args) or **GUI mode** (no args, launches `PoscaKitGUI`)
-- CLI: `poscarkit <subcommand>` (12 subcommands: help, modeling, countcn, slice, slice-to-countcn, supercell, compare, merge, separate, import-to-model, thermo, surface)
-- Interactive terminal: `poscarkit_interact` runs the numbered-menu REPL (`PoscarkitInteract`), now with 13 options including Import to Model, Thermo, and Surface
+- CLI: `poscarkit <subcommand>` (14 subcommands: help, modeling, countcn, slice, slice-to-countcn, surface, supercell, compare, merge, separate, import-to-model, thermo, sof-infer, sro)
+- Interactive terminal: `poscarkit_interact` runs the numbered-menu REPL (`PoscarkitInteract`), now with 13 numbered choices including Import to Model, Thermo, and Surface
 
 ## Architecture
 
@@ -116,9 +116,9 @@ Readers (`src/io/readers/`):
 
 ### CLI layer
 
-`src/cli/poscarkit.py` — argparse-based with 12 subcommands; each `cmd_*` function handles one operation. `main()` dispatches via `args.func(args)`.
+`src/cli/poscarkit.py` — argparse-based with 14 subcommands; each `cmd_*` function handles one operation. `main()` dispatches via `args.func(args)`. `sof-infer --method basis|template` dispatches to `src/modeling/sof_basis.py` or `src/modeling/sof_infer.py`; `sro` uses `src/modeling/sro.py`.
 
-`src/cli/poscarkit_interact.py` — `PoscarkitInteract` class runs an interactive REPL menu (13 options). Each option is a method that prompts for missing inputs. Uses a `Config` TypedDict for config state.
+`src/cli/poscarkit_interact.py` — `PoscarkitInteract` class runs an interactive REPL menu (13 numbered choices). Each choice is a method that prompts for missing inputs. Uses a `Config` TypedDict for config state.
 
 ### Configuration
 
@@ -133,3 +133,10 @@ Readers (`src/io/readers/`):
 - Imports use the `src.` prefix (e.g. `from src.modeling.base import Struct`) because `pip install -e .` makes `src` a package root.
 - Heavy libraries (ASE, matplotlib, pandas) are lazy-imported at point of use, not at module top-level.
 - The `constr` field on `Atom` is a list of `"T"`/`"F"` flags for selective dynamics (`["T","T","T"]` = free, `["F","F","F"]` = fixed, `["T","T","F"]` = fix z-only).
+
+### SOF inference and SRO entry points
+
+- `poscarkit sof-infer --method basis` → `src/modeling/sof_basis.py` (NumPy FCC 1a/3c nearest-basis; absolute labels require `--origin`, `--basis-offset`, or `--reference-poscar`; cubic FCC cells only). `scripts/sublattice_sof.py` is a legacy positional-argument wrapper around the same module.
+- `poscarkit sof-infer --method template` → `src/modeling/sof_infer.py` + `src/modeling/site_geometry.py` (`SiteTemplate` JSON with explicit `origin` and site/group mapping). Methods never fall back to each other.
+- `poscarkit sro` → `src/modeling/sro.py` (`calculate_sro`), the single source of truth for Warren-Cowley alpha, pair counts, and cumulative shells. `scripts/sro_warren_cowley.py` is a legacy wrapper around the same backend; OVITO/`WarrenCowleyParameters` are not required.
+- `scripts/` is development-only and excluded from wheel/sdist (`MANIFEST.in`); runtime code under `src/` never imports `scripts`.

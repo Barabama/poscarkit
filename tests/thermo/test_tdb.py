@@ -41,6 +41,43 @@ class TestTDB(unittest.TestCase):
         self.assertIn("GHSERFE", tdb["functions"])
         self.assertIn("-6.815E+5", tdb["functions"]["SERCO"])
 
+    def test_piecewise_continuation_inside_record(self):
+        for header in ("FUNCTION SERCO", "PARAMETER G(FCC,CO:CO;0)"):
+            with open(self.tmp.name, "w", encoding="utf-8") as stream:
+                stream.write(f"{header} 1.0 1+T; 1000 Y\n 2+T; 6000 N !")
+            with self.assertRaisesRegex(ValueError, "multiple temperature ranges"):
+                parse_tdb(self.tmp.name)
+
+    def test_multiple_temperature_ranges_are_rejected(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".TDB", delete=False, encoding="utf-8"
+        ) as file:
+            file.write(
+                "FUNCTION SERCO 1.0 1+T; 1000 N !\n"
+                "FUNCTION SERCO 1.0 2+T; 6000 N !\n"
+            )
+            path = file.name
+        try:
+            with self.assertRaisesRegex(ValueError, "multiple temperature ranges"):
+                parse_tdb(path)
+        finally:
+            os.unlink(path)
+
+    def test_duplicate_parameter_temperature_ranges_are_rejected(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".TDB", delete=False, encoding="utf-8"
+        ) as file:
+            file.write(
+                "PARAMETER G(FCC,CO:CO;0) 1.0 1+T; 1000 N !\n"
+                "PARAMETER G(FCC,CO:CO;0) 1.0 2+T; 6000 N !\n"
+            )
+            path = file.name
+        try:
+            with self.assertRaisesRegex(ValueError, "multiple temperature ranges"):
+                parse_tdb(path)
+        finally:
+            os.unlink(path)
+
     def test_parse_params_fcc(self):
         tdb = parse_tdb(self.tmp.name, phase="FCC")
         self.assertIn("FCC,CO:CR", tdb["params"])

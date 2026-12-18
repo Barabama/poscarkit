@@ -1,6 +1,10 @@
 import tempfile
 import unittest
+import hashlib
+import os
+from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -61,6 +65,126 @@ class TestCNCounter(unittest.TestCase):
         import pandas as pd
         df = pd.read_csv(csv_file)
         self.assertIn("Cumulative", df.columns)
+
+    def test_countcn_refuses_existing_targets_without_mutation(self):
+        cases = ("directory", "file", "dangling-symlink")
+        for case in cases:
+            with self.subTest(target=case), tempfile.TemporaryDirectory() as folder:
+                parent = Path(folder)
+                target = parent / "test-cn-count"
+                sentinel = b"caller-owned output\n"
+                if case == "directory":
+                    target.mkdir()
+                    (target / "sentinel").write_bytes(sentinel)
+                    protected = target / "sentinel"
+                    expected = hashlib.sha256(sentinel).hexdigest()
+                elif case == "file":
+                    target.write_bytes(sentinel)
+                    protected = target
+                    expected = hashlib.sha256(sentinel).hexdigest()
+                else:
+                    missing_target = parent / "missing-target"
+                    try:
+                        target.symlink_to(missing_target)
+                    except OSError as exc:
+                        self.skipTest(f"Cannot create symlink on this platform: {exc}")
+                    protected = target
+                    expected = os.readlink(target)
+
+                with patch.object(self.counter, "_countCN2files_into") as generate:
+                    with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                        self.counter.countCN2files(outdir=parent)
+                generate.assert_not_called()
+
+                if case == "dangling-symlink":
+                    self.assertTrue(protected.is_symlink())
+                    self.assertEqual(os.readlink(protected), expected)
+                    self.assertFalse(missing_target.exists())
+                else:
+                    self.assertEqual(
+                        hashlib.sha256(protected.read_bytes()).hexdigest(), expected
+                    )
+
+    def test_countcn_publish_race_keeps_replacement_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            target = parent / "test-cn-count"
+            sentinel = b"racing caller output\n"
+
+            def create_output_during_generation(staging, **kwargs):
+                staging.mkdir()
+                target.mkdir()
+                (target / "sentinel").write_bytes(sentinel)
+
+            with patch.object(
+                self.counter,
+                "_countCN2files_into",
+                side_effect=create_output_during_generation,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.counter.countCN2files(outdir=parent)
+
+            self.assertEqual((target / "sentinel").read_bytes(), sentinel)
+            self.assertEqual(list(parent.glob(".test-cn-count-*")), [])
+
+    def test_pbc_counts_periodic_images_and_self_images(self):
+        cubic = Struct(
+            cell=np.eye(3) * 3.0, is_direct=True,
+            atom_list=[Atom(index=0, symbol="Al", coord=np.zeros(3))],
+        )
+        counter = CNCounter(name="periodic", poscar=self.poscar_path)
+        counter.struct = cubic
+        custom, _ = counter.calculate_cn(cutoff=3.0, cutoff_mult=1.05, pbc=True)
+        ase, _ = counter.calculate_cn_ase(cutoff_mult=1.3)
+        self.assertEqual([row.cn for row in custom], [6])
+        self.assertEqual([row.cn for row in ase], [6])
+
+    def test_fcc_conventional_cell_first_shell_has_twelve_neighbors(self):
+        coords = np.array([
+            [0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0],
+        ])
+        structure = Struct(
+            cell=np.eye(3) * 2.0, is_direct=True,
+            atom_list=[Atom(index=i, symbol="Ni", coord=coord) for i, coord in enumerate(coords)],
+        )
+        counter = CNCounter(name="fcc", poscar=self.poscar_path)
+        counter.struct = structure
+        custom, _ = counter.calculate_cn(cutoff=2**0.5, cutoff_mult=1.0, pbc=True)
+        ase, _ = counter.calculate_cn_ase(cutoff_mult=0.8)
+        self.assertEqual([row.cn for row in custom], [12] * 4)
+        self.assertEqual([row.cn for row in ase], [12] * 4)
+
+    def test_mic_searches_nonorthogonal_lattice_translations(self):
+        cell = np.array([[2.0, 0.0, 0.0], [1.8, 0.6, 0.0], [0.0, 0.0, 2.0]])
+        fractional = np.array([[0.0, 0.0, 0.0], [0.49, 0.49, 0.0]])
+        distances = self.counter._pdist_mic(fractional @ cell, cell)
+        self.assertEqual(len(distances), 1)
+        expected = np.linalg.norm(np.array([0.062, -0.306, 0.0]))
+        self.assertAlmostEqual(float(distances[0]), float(expected), places=3)
+
+    def test_skew_image_adjacency_matches_bounded_enumeration(self):
+        cell = np.array([[2., 0., 0.], [1.8, .6, 0.], [0., 0., 2.]])
+        positions = np.array([[0., 0., 0.], [.49, .49, 0.]])
+        self.counter.struct = Struct(cell, atom_list=[
+            Atom(index, "Ni", position) for index, position in enumerate(positions)
+        ])
+        rows, _ = self.counter.calculate_cn(1.43, cutoff_mult=1, pbc=True)
+        actual = np.zeros((2, 2), dtype=int)
+        expected = np.zeros_like(actual)
+        for row in rows:
+            for neighbor in row.neighbors:
+                actual[row.center.index, neighbor.index] += 1
+        for center, end in product(range(2), repeat=2):
+            for shift in product(range(-5, 6), repeat=3):
+                distance = np.linalg.norm((positions[end] + shift - positions[center]) @ cell)
+                expected[center, end] += int(0 < distance <= 1.43)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_ase_excludes_skin_only_neighbors(self):
+        self.counter.struct = Struct(np.eye(3) * 10, is_direct=False, atom_list=[
+            Atom(0, "Al", np.zeros(3)), Atom(1, "Al", np.array([2.7, 0., 0.]))
+        ])
+        self.assertEqual(self.counter.calculate_cn_ase(cutoff_mult=1)[0], [])
 
     def test_cumulative_cn_bi_element(self):
         """Test cumulative CN with a bi-element structure with varying CN.

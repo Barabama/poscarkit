@@ -148,7 +148,9 @@ class TestGetSofsAt(unittest.TestCase):
         self.assertAlmostEqual(result["1a"]["Co"], 0.5, places=4)
 
     def test_nearest_match(self):
-        result = get_sofs_at(self.ir, 1080.0)
+        with self.assertRaisesRegex(ValueError, "absent"):
+            get_sofs_at(self.ir, 1080.0)
+        result = get_sofs_at(self.ir, 1080.0, temperature_policy="nearest")
         self.assertAlmostEqual(result["1a"]["Co"], 0.5, places=4)
 
     def test_custom_map(self):

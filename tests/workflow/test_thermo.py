@@ -53,6 +53,8 @@ def test_thermo_csv_matches_analytic_reference_and_plot_is_readable(thermo, tmp_
     # Weights of AA, AB, BA and BB are 1/16, 3/16, 3/16 and 9/16.
     # The partial row mixes only on the 3c group, so its entropy tests the 3/4 weight.
     np.testing.assert_array_equal(table["T (K)"], t)
+    # Source rows are 1-based data rows after the header: T=1000 is row 3, T=1500 row 2, T=2000 row 1.
+    np.testing.assert_array_equal(table["source_row"], [3, 2, 1])
     np.testing.assert_array_equal(table["DeltaG_f_real (J/mol-atom)"], [-5000, -4000, -3000])
     np.testing.assert_allclose(table["DeltaG_f_random (J/mol-atom)"], 4375 + (2 - s_star) * t, rtol=0, atol=1)
     np.testing.assert_allclose(table["DeltaH_f_random (J/mol-atom)"], 4375, rtol=0, atol=1)

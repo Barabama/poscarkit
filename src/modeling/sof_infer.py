@@ -16,39 +16,23 @@ from src.modeling.base import Atom, Struct
 from src.modeling.site_geometry import SiteTemplate
 
 
-def read_poscar_struct(path: str | Path) -> Struct:
+def read_poscar_struct(path: str | Path, *, diagnostics: list[str] | None = None) -> Struct:
     """Read POSCAR/CONTCAR without de-duplication, preserving input atom order."""
-    try:
-        from pymatgen.io.vasp import Poscar
-    except ImportError as exc:  # pragma: no cover - requires an incomplete installation
-        raise RuntimeError(
-            "SOF inference file input requires pymatgen. Install POSCARKIT with its dependencies (`pip install -e .`)."
-        ) from exc
+    from src.modeling.sof_basis import read_poscar_data
 
-    poscar = Poscar.from_file(
-        str(path), check_for_potcar=False, read_velocities=False
-    )
-    if not poscar.true_names:
-        raise ValueError(
-            "input has no trusted element names (VASP4 or guessed species); provide a POSCAR/CONTCAR with explicit element names"
-        )
-    structure = poscar.structure
-    selective = poscar.selective_dynamics
+    labels, lattice, _, fractional, selective = read_poscar_data(path, diagnostics=diagnostics)
     atoms = []
-    for index, site in enumerate(structure):
-        flags = []
-        if selective is not None:
-            flags = ["T" if value else "F" for value in selective[index]]
+    for index, symbol in enumerate(labels):
         atoms.append(Atom(
             index=index,
-            symbol=site.specie.symbol,
-            coord=np.asarray(site.frac_coords, dtype=float),
-            constr=flags,
+            symbol=symbol,
+            coord=fractional[index],
+            constr=selective[index],
             note="",
             meta=None,
         ))
     return Struct(
-        cell=np.asarray(structure.lattice.matrix, dtype=float),
+        cell=lattice,
         is_direct=True,
         atom_list=atoms,
     )

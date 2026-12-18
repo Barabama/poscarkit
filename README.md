@@ -3,7 +3,7 @@
 **A toolkit for modeling VASP POSCAR files based on Sublattice Occupying Fractions (SOFs).**
 **基于亚晶格占位分数 (SOFs) 的 VASP POSCAR 结构建模工具包.**
 
-[![Version](https://img.shields.io/badge/version-0.10.8-blue)](./pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.11.0-blue)](./pyproject.toml)
 [![Python](https://img.shields.io/badge/python-≥3.11-blue)](./pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
@@ -53,7 +53,7 @@ python main.py modeling --help          # with args → CLI · 带参数→命�
 `python main.py` (no arguments) opens a Tkinter GUI window with sidebar navigation.
 `python main.py`（无参数）打开 Tkinter 图形界面，左侧导航栏切换功能。
 
-- **Sidebar · 侧边栏**: Modeling / Import to Model / Count CN / Slice / Slice to CountCN / Surface / Thermo / Supercell / Compare / Merge / Separate
+- **Sidebar · 侧边栏** (13 buttons · 13 个按钮): Config / Modeling / Import to Model / Slice to CountCN / Count CN / Slice / Surface / Thermo / Supercell / Compare / Merge / Separate / About
 - **Form area · 表单区**: each function shows a parameter form pre-filled from `config.toml`
 - **SOF editor · 占位编辑器**: Modeling form includes an inline SOF table (add/remove elements, real-time sum check)
 - **Log area · 日志区**: real-time logging output at the bottom
@@ -102,6 +102,8 @@ The score is a pair-frequency RMSE in percentage points. `S` fixes the integer c
 
 For the legacy split outputs `*-sqsgen*.vasp` and `*-sof-integers.csv`, select `--enable-sqs --sqs-engine v1`. The GUI exposes the same engine choice, and the interactive menu reads `sqs_engine = "v1"` from its TOML config. Use v1 for scripts that consume the old paths or need legacy site-group layouts. The v1 source is archived at Git revision `05c348f`.
 
+The pinned `sqsgenerator` v1 backend does not expose a random-seed control. Passing `--seeds` with v1 is rejected rather than implying reproducibility; omit seeds to run with the backend's default random behavior. Seeds remain supported for shuffle and SOF-SQS-v2.
+
 旧脚本若依赖 `*-sqsgen*.vasp`、`*-sof-integers.csv` 或 v1 支持的位点组布局，可指定 `--enable-sqs --sqs-engine v1`。GUI 可选引擎，交互菜单从 TOML 读取 `sqs_engine = "v1"`。Git 版本 `05c348f` 保存了旧实现。
 
 ### Count CN · 配位数统计
@@ -144,17 +146,52 @@ poscarkit import-to-model --csv sof_data.csv --config config.toml --phase fcc -t
 With `-o print`, one temperature returns a JSON object; multiple temperatures return one JSON array in request order.
 `-o print` 指定一个温度时输出 JSON 对象；指定多个温度时按请求顺序输出一个 JSON 数组。
 
+默认精确匹配温度，缺失时退出。仅 CLI/API 可显式选择 `--temperature-policy nearest`，等距多解会报错。
+同温度多行须用 `--source-row 2` 等指定原始数据行（表头后的第一行为 1，TC 多表以 Y 表为准）。
+`AL, NI` 与 `AL#2, NI#2` 属于不同亚晶格。JSON 的 `T` 是源温度，`provenance` 分列记录请求值、
+实际值、策略、文件、工作表、原始行与列。`provenance` 的行号字段约定：`source_row` 与 `source_data_row`
+均为表头之后从 1 开始的数据行号（与 `--source-row` 一致），`source_row_index` 为从 0 开始的数据行索引；
+`source_file_line` 是 CSV/文本文件中的物理行号（表头占第 1 行，数据行 n 对应文件第 n+1 行），
+XLSX 输入无物理行概念，记为 `null`。`thermo` 输出的 `source_row` 同样为从 1 开始的数据行号。
+保存及建模模式写入 `.provenance.json`，已有结果不会覆盖。
+文件名以 `p` 表示小数点，例如 `config_1000p9K_nearest_requested3500K.toml`。
+跨工作表重温度无法唯一对齐时会拒绝导入。`thermo` 暂不支持 TDB 分段温度函数或参数。
+
+普通建模使用 shuffle，`--enable-sqs` 默认使用 v2，`--sqs-engine v1` 按各位点组独立调用旧引擎。
+v2 默认在有正 SOF 的各组计数向下或向上取整范围内，最小化组计数和整胞计数的平方偏差之和。
+同分按组、元素顺序选字典序最大的计数，属于可复现的数值约定。严格总数使用固定边际分配。
+候选等价只在单次模板内分组报告，所有输出都保留。
+
 ### Infer SOFs · 从结构反推占位
 
-Provide a versioned site template. Give the origin as a fractional offset of the expanded cell and record the crystallographic choice in `origin_convention`. POSCAR/CONTCAR file I/O ships with the base install.
-提供带版本号的位点模板。原点用扩胞后的分数坐标偏移表示，在 `origin_convention` 中记录所用的晶体学约定，例如 B2 的哪类位点作为原点。基础安装已包含 POSCAR/CONTCAR 文件读写依赖。
+`poscarkit sof-infer` has two explicit methods. They never fall back to each other.
+`poscarkit sof-infer` 提供两种显式方法，二者不会互相静默回退。
+
+| Method · 方法 | Input · 输入 | Output · 输出 | Use when · 适用场景 |
+|---|---|---|---|
+| `basis` | Cubic FCC POSCAR/CONTCAR, plus `--origin`/`--basis-offset` or `--reference-poscar` for absolute labels | Relative `cluster_0..cluster_3`, or absolute `1a`/`3c` when an origin source is supplied | Large disordered/thermally displaced FCC supercells where no explicit template exists |
+| `template` | POSCAR/CONTCAR plus a versioned `SiteTemplate` JSON with explicit `origin` and site/group mapping | Group counts and fractions, optional target differences | Non-cubic cells, multi-site templates, or when group/site identity must be preserved |
 
 ```bash
-poscarkit sof-infer --input CONTCAR --template site-template.json --target target-sof.json
+poscarkit sof-infer --method basis --input CONTCAR --origin 0.125 0 0
+poscarkit sof-infer --method basis --input CONTCAR --reference-poscar ideal.vasp
+poscarkit sof-infer --method template --input CONTCAR --template site-template.json --target target-sof.json
 ```
 
-The command writes `<input>.sof-inference.json` beside the input by default. The file must identify its elements. Distances and tolerances are in angstrom. If an alternate complete mapping fits within `--distance-tolerance` and its mean distance differs from the best mapping by at most `--ambiguity-tolerance`, the report identifies the ambiguous sites. Invalid mappings produce a diagnostic report and exit with status 2.
-默认在输入文件旁写出 `<input>.sof-inference.json`。输入必须能识别元素。距离和容差单位为 Å。若另一套完整配对也满足距离上限，且与最佳配对的每原子平均距离之差在歧义容差以内，报告会列出对应的两组候选位点。重复、超距或歧义会写入诊断报告，命令返回状态码 2。
+The basis method assigns each atom to the nearest FCC basis site with periodic minimum-image distances and reports thermal displacement statistics. Absolute CALPHAD `1a`/`3c` labels are not recoverable from coordinates alone after an arbitrary translation: without `--origin`, `--basis-offset`, or `--reference-poscar` the report contains relative `cluster_0..cluster_3` labels and a warning. `--require-origin` rejects that case instead. The basis method accepts only cubic FCC supercells and points non-cubic cells to `--method template`.
+基点法按周期最小镜像距离把原子归属到最近的 FCC 基点，并报告热位移统计。任意整体平移后，单凭坐标无法恢复 CALPHAD 的绝对 `1a`/`3c` 标签：未提供 `--origin`、`--basis-offset` 或 `--reference-poscar` 时，报告只给相对 `cluster_0..cluster_3` 标签并给出警告；`--require-origin` 则直接拒绝。基点法仅支持立方 FCC 超胞，非立方晶胞会提示改用 `--method template`。
+
+Basis requires one atom per periodic site. Default limits are 0.35 Å maximum displacement and a gap greater than 0.01 Å between the nearest two basis distances. Reference files must retain atom order. SOF and SRO read named POSCARs without removing duplicates. SRO rejects periodic overlaps (≤ 10⁻⁸ Å).
+基点法要求每个周期格点恰有一个原子。默认最大位移为 0.35 Å，最近两个基点的距离差须大于 0.01 Å。参考文件须保持原子顺序。SOF 和 SRO 读取带元素名的 POSCAR，不自动去重。SRO 拒绝周期重合（距离 ≤ 10⁻⁸ Å）。
+
+SOF and SRO validate optional velocity blocks without changing positions. `Lattice velocities and vectors` must immediately follow the coordinates, with state 0 or 1 and six numeric triples. Ion velocities start with a blank line, `Cartesian` (C/K/Kpoints) or `Direct` (D), followed by exactly N finite numeric triples. After a blank line, N bare triples are interpreted as velocities. The CLI warns on stderr and records this assumption in JSON `warnings`. Velocity and lattice-vector rows require three finite ASCII decimal numbers, optionally signed and optionally using E/e exponents. Inline annotations after the required atom coordinates and any selective flags are ignored. Standalone trailing comments, annotations on velocity rows and predictor-corrector records are rejected.
+SOF 和 SRO 校验可选速度块，速度不参与坐标计算。晶格速度块须紧跟坐标，由 `Lattice velocities and vectors`、状态 0 或 1 和六行三列数值组成。原子速度块以空行、`Cartesian`（C/K/Kpoints）或 `Direct`（D）起始，随后恰有 N 行。空行后恰好 N 行裸三元组与速度无法区分，按速度处理，命令行会在标准错误中提示，并在 JSON 的 `warnings` 中记录。速度块和其中的晶格矢量每行须为三个有限 ASCII 十进制数，允许正负号及 E/e 指数。原子坐标及必需的选择性动力学标志后的行内注释会被忽略。独立尾注、速度行注释和预测校正记录会被拒绝。
+
+The template method maps atoms one-to-one onto the expanded template. Give the origin as a fractional offset of the expanded cell and record the crystallographic choice in `origin_convention`. Distances and tolerances are in angstrom. If an alternate complete mapping fits within `--distance-tolerance` and its mean distance differs from the best mapping by at most `--ambiguity-tolerance`, the report identifies the ambiguous sites. Duplicate coordinates, distance failures, and ambiguous mappings produce a diagnostic report and exit with status 2.
+模板法把原子一一映射到展开后的模板位点。原点用扩胞后的分数坐标偏移表示，在 `origin_convention` 中记录晶体学约定。距离和容差单位为 Å。若另一套完整配对也满足距离上限，且与最佳配对的每原子平均距离之差在歧义容差以内，报告会列出候选位点。重复坐标、超距或歧义映射会写入诊断报告并返回状态码 2。
+
+Both methods write `<input>.sof-inference.json` beside the input by default (override with `--out`) and never modify the input file. The report records `method`, `status`, `origin_source`/template, group counts and fractions, and the atom-to-site mapping.
+两种方法默认在输入旁写出 `<input>.sof-inference.json`（可用 `--out` 覆盖），且不改写输入文件。报告记录 `method`、`status`、`origin_source` 或模板、分组计数与占位分数，以及原子到位点的映射。
 
 Minimal template and target examples
 
@@ -185,6 +222,9 @@ The expanded lattice is `diag(factors) @ lattice`. Each unit-cell site repeats a
 poscarkit sro --input POSCAR CONTCAR --outdir sro-results --nneigh 0 8 14
 poscarkit sro --input CONTCAR --outdir sro-results --nneigh 0 8 14 --template site-template.json
 ```
+
+`poscarkit sro` is the only supported user entry point. The package backend in `src/modeling/sro.py` computes alpha, pair counts, and shells; `scripts/sro_warren_cowley.py` is a legacy wrapper around the same code and writes the older TXT/CSV/heatmap files. OVITO and `WarrenCowleyParameters` are not required and are not part of the base install; they are declared only in the optional `sro-ovito` extra for external cross-checks.
+`poscarkit sro` 是唯一受支持的用户入口。数值逻辑位于 `src/modeling/sro.py`；`scripts/sro_warren_cowley.py` 只是同一代码的 legacy 包装，用于生成旧版 TXT/CSV/热图文件。OVITO 与 `WarrenCowleyParameters` 不是必需依赖，也不在基础安装中，仅在可选 `sro-ovito` extra 中声明，供外部交叉验证使用。
 
 `--nneigh` gives strictly increasing **cumulative directed neighbor counts per center**, beginning with 0. It is not a distance cutoff. The command writes `<input-name>.sro.json` and `<input-name>.sro.csv` for each input under `--outdir`. JSON records the shell boundaries and distances, elemental pair counts, conditional probabilities, bulk concentrations, Warren–Cowley α, and directed periodic-image edges. CSV includes element and optional group pair records plus each directed edge's site indices and image translation.
 `--nneigh` 是每个中心的**累计有向邻居数**，必须从 0 开始严格递增；它不是距离截断值。命令为每个输入在 `--outdir` 下写出 `<输入文件名>.sro.json` 和 `<输入文件名>.sro.csv`。JSON 记录壳层边界与距离、元素配对计数、条件概率、全胞元素浓度、Warren–Cowley α 及周期像有向边。CSV 包含元素和可选分组配对，以及带位点索引和周期像位移的逐边记录。
@@ -306,6 +346,10 @@ Custom phases can be added · 可添加自定义相 (see `config.toml` Advanced 
 │   │   ├── base.py              #    Atom, Struct, SimplePoscar
 │   │   ├── countcn.py           #    CN counter with KDTree & ASE backends
 │   │   ├── model.py             #    ModelStruct — shuffle & SQS allocation
+│   │   ├── site_geometry.py     #    SiteTemplate for explicit site/group maps
+│   │   ├── sof_basis.py         #    NumPy FCC 1a/3c basis method
+│   │   ├── sof_infer.py         #    template-method atom-to-site matching
+│   │   ├── sro.py               #    Warren-Cowley alpha and pair statistics
 │   │   ├── slice.py             #    Slicer — Miller-index layer slicing
 │   │   ├── surface.py           #    SurfaceBuilder — slab generation · 表面 slab 建模
 │   │   └── supercell.py         #    supercell generation · 超胞生成
@@ -321,6 +365,7 @@ Custom phases can be added · 可添加自定义相 (see `config.toml` Advanced 
 │       ├── slice_to_countcn.py  #    slice + CN per layer · 切片+逐层配位
 │       └── thermo.py            #    Sconf + DeltaG pipeline · 热力学管道
 ├── tests/                       # unit tests · 单元测试
+├── scripts/                     # development-only scripts (not packaged) · 仅开发脚本（不打包）
 ├── main.py                      # program entry · 程序入口
 ├── pyproject.toml               # project metadata & deps · 项目元数据
 ├── config.toml                  # user configuration · 用户配置
@@ -333,12 +378,12 @@ Custom phases can be added · 可添加自定义相 (see `config.toml` Advanced 
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest tests/ -ra --tb=short          # same collection as release CI · 与发版 CI 收集一致
+python -m pytest -ra --tb=short                 # authoritative full suite · 全量测试唯一口径
 python -m pytest tests/modeling/test_supercell.py -q
 ```
 
-The structure tests use pymatgen to read back POSCAR files. Tk GUI tests require a working display or Xvfb.
-结构测试通过 pymatgen 回读 POSCAR。Tk 图形界面测试需要可用的显示环境，也可以使用 Xvfb。
+Run pytest from the repository root so `tests/io` does not shadow the standard-library `io` module. `python -m unittest discover -s tests -t .` is a fallback but cannot collect pytest parametrization. The structure tests use pymatgen to read back POSCAR files. Tk GUI tests require a working display or Xvfb and are skipped per class with an explicit reason when Tk is unavailable.
+请在仓库根目录运行 pytest，避免 `tests/io` 遮蔽标准库 `io`。`python -m unittest discover -s tests -t .` 仅作备用，无法收集 pytest 参数化用例。结构测试通过 pymatgen 回读 POSCAR；Tk 图形界面测试需要显示环境或 Xvfb，Tk 不可用时按测试类跳过并给出明确原因。
 
 ---
 

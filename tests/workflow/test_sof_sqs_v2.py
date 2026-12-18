@@ -3,15 +3,95 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 from pymatgen.io.vasp import Poscar
+from src.modeling.sof_sqs import integerize_targets
 
 
 FACTORS = (2, 2, 3)
+
+
+def test_disjoint_support_cli_readback(tmp_path, cli):
+    config = tmp_path / "disjoint.toml"
+    config.write_text('''[B2]
+cell = [3, 3, 3]
+A.atoms = ["Ni", [[0, 0, 0]]]
+B.atoms = ["Ni", [[0.5, 0.5, 0.5]]]
+A.sofs = {Al=0.5625, Co=0.4375}
+B.sofs = {Fe=0.2925, Ni=0.29125, Ti=0.41625}
+''', encoding="utf-8")
+    result = cli("modeling", "--config", config, "--phase", "B2", "--name", "joint",
+                 "--factors", 2, 2, 2, "--enable-sqs", "--nneigh", 0, 8, "--iterations", 10)
+    assert result.returncode == 0, result.stderr
+    folder = tmp_path / "output/joint"
+    manifest = json.loads((folder / "joint-sqs-v2-manifest.json").read_text())
+    run = manifest["runs"][0]
+    path = folder / run["poscar"]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == run["poscar_sha256"]
+    structure = Poscar.from_file(path).structure
+    grid = structure.frac_coords * 4
+    np.testing.assert_allclose(grid, np.rint(grid), atol=1e-8)
+    sites = {tuple(key): atom.species_string for key, atom in zip(np.rint(grid).astype(int) % 4, structure, strict=True)}
+    assert len(sites) == len(structure) == 16
+    for parity, expected in enumerate((Counter(Al=5, Co=3), Counter(Fe=3, Ni=2, Ti=3))):
+        assert Counter(sites[tuple(2 * np.array(key) + parity)] for key in np.ndindex(2, 2, 2)) == expected
+    assert Counter(sites.values()) == manifest["integerization"]["actual_total_counts"]
+
+
+def test_joint_rounding_balances_shared_elements():
+    targets = {name: {"Al": 0.5, "Ni": 0.5} for name in ("A", "B")}
+    result = integerize_targets(["A", "B"], ["Al", "Ni"], np.array([0, 1]), targets)
+    np.testing.assert_array_equal(result["counts"], [[1, 0], [0, 1]])
+
+
+def test_joint_integerization_respects_group_support_and_matches_brute_force_oracle():
+    groups = ["A", "B"]
+    elements = ["Al", "Co", "Fe", "Ni", "Ti"]
+    labels = np.repeat([0, 1], 8)
+    targets = {
+        "A": {"Al": 0.5625, "Co": 0.4375},
+        "B": {"Fe": 0.2925, "Ni": 0.29125, "Ti": 0.41625},
+    }
+    manifest = integerize_targets(groups, elements, labels, targets)
+    actual = manifest["counts"]
+
+    choices = []
+    for group in groups:
+        allowed = [element for element in elements if targets[group].get(element, 0) > 0]
+        capacity = 8
+        options = []
+        for first in range(capacity + 1):
+            for second in range(capacity - first + 1):
+                if len(allowed) == 2:
+                    vector = {allowed[0]: first, allowed[1]: second, "remainder": capacity - first - second}
+                    if vector["remainder"]:
+                        continue
+                else:
+                    third = capacity - first - second
+                    vector = dict(zip(allowed, (first, second, third), strict=True))
+                error = sum(
+                    (vector.get(element, 0) - 8 * targets[group].get(element, 0)) ** 2
+                    for element in elements
+                )
+                tie = sum(index * vector.get(element, 0) for index, element in enumerate(elements))
+                options.append((error, tie, vector))
+        choices.append(options)
+    oracle = min(
+        (
+            round(left[0] + right[0], 12), left[1] + right[1],
+            tuple(left[2].get(element, 0) for element in elements),
+            tuple(right[2].get(element, 0) for element in elements),
+        )
+        for left in choices[0] for right in choices[1]
+    )
+    expected = np.asarray([oracle[2], oracle[3]])
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual, [[5, 3, 0, 0, 0], [0, 0, 3, 2, 3]])
 
 
 def _b2_config(path: Path) -> Path:

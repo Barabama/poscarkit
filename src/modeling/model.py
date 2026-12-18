@@ -152,7 +152,12 @@ class ModelStruct:
             logging.warning("No structure info provided.")
             return site_integers
 
-        symbol_count = {s: c for s, c in unitcell.symbol_count}
+        grouped_atoms: dict[str, list[Any]] = defaultdict(list)
+        symbol_count = {symbol: count for symbol, count in unitcell.symbol_count}
+        for atom in unitcell:
+            match = re.match(r"(\d+[a-z]+)-[A-Za-z]+", atom.note)
+            if match:
+                grouped_atoms[match.group(1)].append(atom)
         for site, data in struct_info.items():
             # Continue cell
             if site == "cell":
@@ -185,10 +190,16 @@ class ModelStruct:
             elem, coords = data["atoms"]
             if elem not in symbol_count:
                 raise ValueError(f"Element {elem} not found in struct {unitcell}.")
+            if len(grouped_atoms.get(site, [])) != len(coords):
+                raise ValueError(
+                    f"Configured group {site!r} has {len(coords)} geometric sites, "
+                    f"but the unit-cell POSCAR carries {len(grouped_atoms.get(site, []))} "
+                    "atoms tagged for that site group."
+                )
             result, log_rows = _integer_fractions(
                 fracts=fractions,
                 factors=factors,
-                multipl=symbol_count[elem],
+                multipl=len(coords),
             )
             site_integers[(site, elem)] = result
             # Tag log rows with site and phase info
@@ -241,7 +252,7 @@ class ModelStruct:
 
             # Assign symbols and meta
             slsl = len(str(len(sub_list)))
-            for idx, (symbol, atom) in enumerate(zip(symbols, sub_list), start=1):
+            for idx, (symbol, atom) in enumerate(zip(symbols, sub_list, strict=True), start=1):
                 atom.symbol = symbol
                 atom.meta = f"s{idx:0{slsl}d}"
 
@@ -341,7 +352,13 @@ class ModelStruct:
         results = []
         sqsgen_list: list[Struct] = []
         for (site, elem), comps in site_integers.items():
-            struct_site = unitcell.classify(elem)
+            selected = [atom for atom in unitcell if atom.note == f"{site}-{elem}"]
+            if not selected:
+                raise ValueError(
+                    f"Legacy SQS/v1 cannot identify prototype geometry for site group {site!r}; "
+                    "provide POSCAR site notes generated from the configured geometry."
+                )
+            struct_site = unitcell.copy(atom_list=selected)
             json_info = {
                 "iterations": int(iterations),
                 "sublattice_mode": "split",

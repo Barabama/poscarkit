@@ -5,6 +5,7 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
+import re
 from numbers import Integral
 from pathlib import Path
 from shutil import copyfileobj
@@ -19,6 +20,27 @@ from src.modeling.supercell import unitcell2file, supercell2file
 from src.modeling.model import ModelStruct
 
 DEFAULT_SQS_ENGINE = "v2"
+
+
+def _publish_directory_exclusive(staging: Path, target: Path) -> None:
+    published: list[Path] = []
+    try:
+        target.mkdir()
+        for source in staging.iterdir():
+            if not source.is_file():
+                raise RuntimeError(f"Unexpected staged modeling output: {source}")
+            destination = target / source.name
+            with source.open("rb") as input_file, destination.open("xb") as output_file:
+                published.append(destination)
+                copyfileobj(input_file, output_file)
+    except BaseException:
+        for path in published:
+            path.unlink(missing_ok=True)
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+        raise
 
 
 def run_modeling(
@@ -63,6 +85,11 @@ def run_modeling(
         raise ValueError("--sqs-engine v2 requires --enable-sqs")
     if enable_sqs and iterations is not None and (int(iterations) != iterations or iterations <= 0):
         raise ValueError("SQS iterations must be a positive integer")
+    if enable_sqs and engine == "v1" and any(seed is not None for seed in shuffle_seeds):
+        raise ValueError(
+            "SOF-SQS-v1 uses sqsgenerator, which exposes no seed control; "
+            "remove --seeds because v1 seed reproducibility is unsupported"
+        )
 
     outdir = outdir / name
     if use_v2:
@@ -81,7 +108,17 @@ def run_modeling(
             compare_methods=compare_methods,
             phase_name=phase_name,
         )
-    outdir.mkdir(parents=True, exist_ok=True)
+    target_outdir = outdir
+    if target_outdir.exists() or target_outdir.is_symlink():
+        raise FileExistsError(
+            f"Refusing to overwrite existing modeling output directory: {target_outdir}"
+        )
+    target_outdir.parent.mkdir(parents=True, exist_ok=True)
+    temporary = TemporaryDirectory(
+        prefix=f".{name}-modeling-", dir=target_outdir.parent
+    )
+    outdir = Path(temporary.name) / target_outdir.name
+    outdir.mkdir()
 
     # Get unitcell
     if poscar.is_file():
@@ -130,11 +167,39 @@ def run_modeling(
         struct.add_constraints()
         poscar = outdir.joinpath(filename)
         SimplePoscar.write_poscar(poscar=poscar, struct=struct, comment=str(filename))
+        if structure_info and (re.search(r"-(?:shuffle|sqsgen)\d+$", filename.stem)
+                               or (enable_sqs and len(modeler.site_integers) == 1)):
+            from src.modeling.sof_infer import infer_sof, read_poscar_struct
+            from src.modeling.sof_sqs import template_from_structure_info
+
+            template, _ = template_from_structure_info(structure_info, supercell_factors)
+            readback = infer_sof(read_poscar_struct(poscar), template)
+            expected = {
+                site: {element: count for element, count in counts.items() if count}
+                for (site, _), counts in modeler.site_integers.items()
+            }
+            actual = {
+                site: values["counts"]
+                for site, values in readback.get("groups", {}).items()
+            }
+            if readback["status"] != "ok" or actual != expected:
+                raise RuntimeError(
+                    f"Written structure {poscar} failed independent site/occupancy readback: "
+                    f"status={readback['status']}, expected={expected}, actual={actual}"
+                )
+            logging.info(
+                "Independent POSCAR readback passed: path=%s atoms=%s counts=%s sha256=%s",
+                poscar, len(readback["atom_mapping"]), actual,
+                hashlib.sha256(poscar.read_bytes()).hexdigest(),
+            )
         logging.info(f"Structure saved to {poscar}")
         filepaths.append(poscar)
 
-    logging.info(f"Structures generation completed, files saved to {outdir}")
-    return filepaths
+    _publish_directory_exclusive(outdir, target_outdir)
+    temporary.cleanup()
+    published_paths = [target_outdir / path.name for path in filepaths]
+    logging.info(f"Structures generation completed, files saved to {target_outdir}")
+    return published_paths
 
 
 def _run_sof_sqs_v2(
@@ -292,7 +357,11 @@ def _run_sof_sqs_v2(
                 for group, row in zip(groups, run["counts_by_group"], strict=True)
             }
             actual_counts = {group: data["counts"] for group, data in mapped["groups"].items()}
-            if mapped["status"] != "ok" or actual_counts != expected_counts:
+            site_symbols = {(row["site_id"], tuple(row["translation"])): row["symbol"]
+                            for row in mapped.get("atom_mapping", [])}
+            expected_symbols = {(site.site_id, site.translation): symbol for site, symbol in
+                                zip(template.expand_sites(), struct.symbols, strict=True)}
+            if mapped["status"] != "ok" or actual_counts != expected_counts or site_symbols != expected_symbols:
                 raise RuntimeError(f"Generated {filename} failed template and occupancy readback: {mapped['status']}")
             run.update(poscar=filename, poscar_sha256=hashlib.sha256(output_path.read_bytes()).hexdigest(),
                        readback_group_counts=actual_counts)

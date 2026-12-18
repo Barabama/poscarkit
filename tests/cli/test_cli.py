@@ -206,6 +206,29 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(main(), 0)
                 self.assertIn("usage:", fake_out.getvalue())
 
+    def test_cli_countcn_dangling_output_link_fails_without_traceback(self):
+        outdir = self.test_dir / "output"
+        outdir.mkdir()
+        target = outdir / "cli-countcn-cn-count"
+        missing_target = self.test_dir / "missing-output-target"
+        try:
+            target.symlink_to(missing_target)
+        except OSError as exc:
+            self.skipTest(f"Cannot create symlink on this platform: {exc}")
+        link_text = target.readlink()
+
+        result = self._run_public_cli(
+            "countcn", "--name", "cli-countcn", "--poscar", self.poscar_file,
+            "--outdir", outdir,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("Refusing to overwrite existing countcn output", result.stderr)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.readlink(), link_text)
+        self.assertFalse(missing_target.exists())
+
     def test_cmd_compare_identical(self):
         """Test compare command with identical structures."""
         args = argparse.Namespace(poscar1=str(self.poscar_file), poscar2=str(self.poscar_file))
@@ -405,8 +428,9 @@ class TestCLI(unittest.TestCase):
         env["PYTHONPATH"] = os.pathsep.join(
             part for part in (str(repo_root), env.get("PYTHONPATH", "")) if part
         )
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return subprocess.run(
-            [sys.executable, str(repo_root / "main.py"), *map(str, args)],
+            [sys.executable, "-B", str(repo_root / "main.py"), *map(str, args)],
             cwd=self.test_dir,
             env=env,
             text=True,

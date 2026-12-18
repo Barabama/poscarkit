@@ -1,6 +1,7 @@
 """Import real table layouts and check which atoms land on each sublattice."""
 
 import json
+import hashlib
 import tomllib
 from collections import Counter
 
@@ -77,9 +78,92 @@ def test_import_print_produces_one_json_document(import_model, temperatures):
         payload = [payload]
     assert [row["T"] for row in payload] == list(temperatures)
     assert payload[0]["sofs"]["1a"] == {"Al": 1.0}
+    assert payload[0]["provenance"]["source_sheet"] == "Y"
+    assert payload[0]["provenance"]["source_row"] == 1
+    assert payload[0]["provenance"]["source_row_index"] == 0
+    # XLSX has no meaningful physical file line.
+    assert payload[0]["provenance"]["source_file_line"] is None
+    assert payload[0]["provenance"]["phase_selection"] == {
+        "mode": "explicit", "phase": "FCC",
+    }
     assert payload[0]["sofs"]["3c"] == pytest.approx({"Al": 1 / 6, "Ti": 5 / 6})
     if len(temperatures) > 1:
         assert payload[1]["sofs"] == {"1a": {"Ti": 1.0}, "3c": {"Al": 0.5, "Ti": 0.5}}
+
+
+def test_multi_phase_tc_requires_selection_and_records_cli_selection(tmp_path, cli, import_model):
+    data = tmp_path / "multi-phase.csv"
+    pd.DataFrame({
+        "T": [1000, 1100], "G(FCC)": [10, 11], "G(BCC)": [20, 21],
+        "Y(FCC,AL)": [1, 1], "Y(FCC,TI)": [0, 0],
+        "Y(FCC,AL#2)": [1, 1], "Y(FCC,TI#2)": [0, 0],
+        "Y(BCC,AL)": [0, 0], "Y(BCC,TI)": [1, 1],
+        "Y(BCC,AL#2)": [0, 0], "Y(BCC,TI#2)": [1, 1],
+    }).to_csv(data, index=False)
+    input_hash = hashlib.sha256(data.read_bytes()).hexdigest()
+
+    selected = import_model("multi-phase.csv", "-t", 1000, "-o", "print")
+
+    assert selected.returncode == 0, selected.stderr
+    payload = json.loads(selected.stdout)
+    assert payload["provenance"]["phase"] == "FCC"
+    assert payload["sofs"] == {"1a": {"Al": 1.0}, "3c": {"Al": 1.0}}
+    assert payload["provenance"]["phase_selection"] == {
+        "mode": "explicit", "phase": "FCC",
+    }
+
+    workbook = tmp_path / "multi-phase.xlsx"
+    frame = pd.read_csv(data)
+    y_columns = ["T", *(column for column in frame if column.startswith("Y("))]
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        frame[y_columns].to_excel(writer, sheet_name="Y", index=False)
+        frame[["T", "G(FCC)", "G(BCC)"]].to_excel(writer, sheet_name="G", index=False)
+    workbook_hash = hashlib.sha256(workbook.read_bytes()).hexdigest()
+    selected_xlsx = import_model("multi-phase.xlsx", "-t", 1000, "-o", "print")
+    assert selected_xlsx.returncode == 0, selected_xlsx.stderr
+    xlsx_payload = json.loads(selected_xlsx.stdout)
+    assert xlsx_payload["sofs"] == payload["sofs"]
+    assert xlsx_payload["provenance"]["source_sheet"] == "Y"
+    assert xlsx_payload["provenance"]["phase_selection"] == {
+        "mode": "explicit", "phase": "FCC",
+    }
+    assert hashlib.sha256(workbook.read_bytes()).hexdigest() == workbook_hash
+
+    teacher_workbook = tmp_path / "teacher-multi-sheet.xlsx"
+    teacher_frame = pd.DataFrame({
+        "T": [1000], "AL": [1], "NI": [0], "AL#2": [1], "NI#2": [0],
+    })
+    with pd.ExcelWriter(teacher_workbook, engine="openpyxl") as writer:
+        teacher_frame.to_excel(writer, sheet_name="first", index=False)
+        teacher_frame.to_excel(writer, sheet_name="second", index=False)
+    teacher_hash = hashlib.sha256(teacher_workbook.read_bytes()).hexdigest()
+    teacher_result = cli(
+        "import-to-model", "--csv", teacher_workbook,
+        "--config", tmp_path / "prototype.toml", "--phase", "fcc",
+        "--factors", 2, 2, 2, "-t", 1000, "-o", "print",
+    )
+    assert teacher_result.returncode == 1
+    assert "Teacher format requires one sheet per source file" in teacher_result.stderr
+    assert hashlib.sha256(teacher_workbook.read_bytes()).hexdigest() == teacher_hash
+
+    tdb = tmp_path / "minimal.TDB"
+    tdb.write_text(
+        "PARAMETER G(FCC,AL:AL;0) 1.0 0; 6000 N !\n"
+        "PHASE FCC % 2 0.25 0.75 !\n",
+        encoding="utf-8",
+    )
+    rejected = cli("thermo", "--data", data, "--tdb", tdb, "--outdir", "thermo-no-phase")
+    assert rejected.returncode == 1
+    assert "Multiple TC phase blocks found: BCC, FCC" in rejected.stderr
+
+    thermo = cli("thermo", "--data", data, "--tdb", tdb, "--phase", "FCC",
+                 "--name", "selected", "--outdir", "thermo-selected")
+    assert thermo.returncode == 0, thermo.stderr
+    result_csv = next((tmp_path / "thermo-selected" / "selected").glob("Thermo_*.csv"))
+    result_frame = pd.read_csv(result_csv)
+    assert result_frame["phase"].tolist() == ["FCC", "FCC"]
+    assert result_frame["phase_selection"].tolist() == ["explicit: FCC", "explicit: FCC"]
+    assert hashlib.sha256(data.read_bytes()).hexdigest() == input_hash
 
 
 def test_saved_config_can_be_used_for_modeling(tmp_path, cli, import_model, read_l12):
@@ -143,6 +227,89 @@ def test_import_reports_missing_table_or_temperature(import_model):
     assert result.returncode != 0
     assert "No temperatures specified" in result.stderr
     assert not result.stdout.strip()
+
+
+def test_import_rejects_absent_temperature_and_preserves_decimal_identity(tmp_path, import_model):
+    source = tmp_path / "decimal.csv"
+    source.write_text(
+        "T,AL,NI,AL#2,NI#2\n"
+        "1000.1,1,0,0,1\n"
+        "1000.9,0,1,1,0\n",
+        encoding="utf-8",
+    )
+    missing = import_model(source, "-t", 3500, "-o", "print")
+    assert missing.returncode != 0
+    assert "absent" in missing.stderr
+    assert not missing.stdout.strip()
+
+    first = import_model(source, "-t", 1000.1, "-o", "print")
+    second = import_model(source, "-t", 1000.9, "-o", "print")
+    assert first.returncode == second.returncode == 0
+    first_data, second_data = json.loads(first.stdout), json.loads(second.stdout)
+    assert first_data["sofs"] == {"1a": {"Al": 1.0}, "3c": {"Ni": 1.0}}
+    assert second_data["sofs"] == {"1a": {"Ni": 1.0}, "3c": {"Al": 1.0}}
+    assert first_data["provenance"]["source_temperature_K"] == 1000.1
+    assert second_data["provenance"]["source_temperature_K"] == 1000.9
+
+    saved = import_model(source, "-t", 1000.1, 1000.9, "-o", "save-config", "--outdir", "decimal-out")
+    assert saved.returncode == 0, saved.stderr
+    assert (tmp_path / "decimal-out/config_1000p1K.toml").exists()
+    assert (tmp_path / "decimal-out/config_1000p9K.toml").exists()
+    nearest = import_model(
+        source, "-t", 3500, "--temperature-policy", "nearest", "-o", "print"
+    )
+    assert nearest.returncode == 0
+    nearest_data = json.loads(nearest.stdout)
+    assert nearest_data["provenance"]["requested_temperature_K"] == 3500
+    assert nearest_data["provenance"]["source_temperature_K"] == 1000.9
+    assert nearest_data["sofs"] == second_data["sofs"]
+    assert nearest_data["provenance"]["temperature_policy"] == "nearest"
+    assert nearest_data["T"] == 1000.9
+    options = (source, "-t", 3500, "--temperature-policy", "nearest", "-o", "save-config")
+    assert import_model(*options).returncode == 0
+    path = tmp_path / "output/config_1000p9K_nearest_requested3500K.toml"
+    before = path.read_bytes()
+    assert import_model(*options).returncode != 0
+    assert path.read_bytes() == before
+
+
+def test_duplicate_temperature_rows_keep_distinct_sublattices_and_provenance(tmp_path, import_model, read_l12):
+    source = tmp_path / "same-temperature.csv"
+    source.write_text(
+        "T,AL,NI,AL#2,NI#2\n"
+        "1000,1,0,0,1\n"
+        "1000,0,1,1,0\n",
+        encoding="utf-8",
+    )
+    ambiguous = import_model(source, "-t", 1000, "-o", "print")
+    assert ambiguous.returncode != 0
+    assert "source rows" in ambiguous.stderr
+
+    first = import_model(source, "-t", 1000, "--source-row", 1, "-o", "print")
+    second = import_model(source, "-t", 1000, "--source-row", 2, "-o", "print")
+    assert first.returncode == second.returncode == 0
+    first_data, second_data = json.loads(first.stdout), json.loads(second.stdout)
+    assert first_data["sofs"] == {"1a": {"Al": 1.0}, "3c": {"Ni": 1.0}}
+    assert second_data["sofs"] == {"1a": {"Ni": 1.0}, "3c": {"Al": 1.0}}
+    assert first_data["provenance"]["source_row"] == first_data["provenance"]["source_data_row"] == 1
+    assert second_data["provenance"]["source_row"] == second_data["provenance"]["source_data_row"] == 2
+    assert first_data["provenance"]["source_row_index"] == 0
+    assert second_data["provenance"]["source_row_index"] == 1
+    assert first_data["provenance"]["source_file_line"] == 2
+    assert second_data["provenance"]["source_file_line"] == 3
+
+    result = import_model(source, "-t", 1000, "--source-row", 1, "-o", "save-config", "--outdir", "rows")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "rows/config_1000K_row1.toml").exists()
+    assert (tmp_path / "rows/config_1000K_row1.provenance.json").exists()
+
+    for row, first_group, second_group in ((1, "Al", "Ni"), (2, "Ni", "Al")):
+        run = import_model(source, "-t", 1000, "--source-row", row, "--name", "instance")
+        assert run.returncode == 0, run.stderr
+        path = tmp_path / "output" / f"instance_1000K_row{row}" / f"instance_1000K_row{row}-shuffle1.vasp"
+        structure, geometry = read_l12(path, 3.774)
+        assert Counter(structure[index].species_string for index in geometry["1a"].values()) == Counter({first_group: 8})
+        assert Counter(structure[index].species_string for index in geometry["3c"].values()) == Counter({second_group: 24})
 
 
 def test_exported_symbols_are_usable_in_poscar(tmp_path, import_model, read_l12):

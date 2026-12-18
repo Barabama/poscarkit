@@ -1,6 +1,9 @@
 import tempfile
 import unittest
+import hashlib
+import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -84,6 +87,87 @@ Direct
 
 
 class TestSimplePoscar(unittest.TestCase):
+    def test_scaled_cartesian_to_direct_preserves_each_atom(self):
+        source = "fixture\n2\n1 0 0\n0 1 0\n0 0 1\nAl Ni\n1 1\nCartesian\n0 0 0\n.25 .5 .75\n"
+        with tempfile.TemporaryDirectory() as folder:
+            for direct in (True, False):
+                output = Path(folder) / f"POSCAR-{direct}"
+                SimplePoscar.write_poscar(output, SimplePoscar.read_poscar(source), is_direct=direct)
+                structure = SimplePoscar.read_poscar(output)
+                self.assertEqual(structure.symbols, ["Al", "Ni"])
+                np.testing.assert_allclose(structure.get_coords(False), [[0, 0, 0], [.5, 1, 1.5]])
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                SimplePoscar.read_poscar(source.replace(".25", "nan"))
+
+    def test_write_refuses_existing_file_and_dangling_symlink(self):
+        struct = SimplePoscar.read_poscar(poscar1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            existing = root / "existing.vasp"
+            sentinel = b"caller-owned POSCAR\n"
+            existing.write_bytes(sentinel)
+            digest = hashlib.sha256(existing.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                SimplePoscar.write_poscar(existing, struct)
+            self.assertEqual(hashlib.sha256(existing.read_bytes()).hexdigest(), digest)
+
+            dangling = root / "dangling.vasp"
+            missing_target = root / "missing-target.vasp"
+            try:
+                dangling.symlink_to(missing_target)
+            except OSError as exc:
+                self.skipTest(f"Cannot create symlink on this platform: {exc}")
+            link_text = dangling.readlink()
+            with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                SimplePoscar.write_poscar(dangling, struct)
+            self.assertTrue(dangling.is_symlink())
+            self.assertEqual(dangling.readlink(), link_text)
+            self.assertFalse(missing_target.exists())
+
+    def test_write_failure_after_staging_preserves_racing_sentinel(self):
+        struct = SimplePoscar.read_poscar(poscar1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "racing.vasp"
+            sentinel = b"created after staging\n"
+            real_link = os.link
+
+            def create_sentinel_then_link(source, destination):
+                Path(destination).write_bytes(sentinel)
+                real_link(source, destination)
+
+            with patch("src.modeling.base.os.link", side_effect=create_sentinel_then_link):
+                with self.assertRaises(FileExistsError):
+                    SimplePoscar.write_poscar(output, struct)
+            self.assertEqual(output.read_bytes(), sentinel)
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+    def test_read_write_preserves_coincident_atoms_and_rejects_truncation(self):
+        coincident = poscar1.replace(
+            "0.5000000000000000 0.5000000000000000 0.0000000000000000",
+            "0.0000000000000000 0.0000000000000000 0.0000000000000000",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "input.vasp"
+            path.write_text(coincident, encoding="utf-8")
+            structure = SimplePoscar.read_poscar(path)
+            self.assertEqual(len(structure), 4)
+            output = Path(temp_dir) / "roundtrip.vasp"
+            SimplePoscar.write_poscar(output, structure)
+            self.assertEqual(len(SimplePoscar.read_poscar(output)), 4)
+            path.write_text("\n".join(coincident.splitlines()[:-1]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Truncated POSCAR"):
+                SimplePoscar.read_poscar(path)
+
+    def test_merge_rejects_different_cells(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first, second = root / "one.vasp", root / "two.vasp"
+            first.write_text(poscar1, encoding="utf-8")
+            second.write_text(poscar1.replace("3.7740000000000000", "4.0000000000000000"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "different cells"):
+                SimplePoscar.merge_poscar([first, second], root)
+
     def test_compare_poscar_identical(self):
         """Test comparing two identical POSCAR files."""
         with tempfile.TemporaryDirectory() as temp_dir:

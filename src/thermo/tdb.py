@@ -12,7 +12,6 @@ needed to build Gibbs free energy expressions.
 """
 
 import re
-import warnings
 
 
 def parse_tdb(tdb_path: str, phase: str | None = None) -> dict:
@@ -31,7 +30,7 @@ def parse_tdb(tdb_path: str, phase: str | None = None) -> dict:
         lines = f.readlines()
 
     # Strip comments and join (multi-line records become single-line)
-    text = "".join(_strip_comment(line) for line in lines)
+    text = " ".join(_strip_comment(line) for line in lines)
 
     functions: dict[str, str] = {}
     params: dict[str, str] = {}
@@ -43,6 +42,8 @@ def parse_tdb(tdb_path: str, phase: str | None = None) -> dict:
             continue
 
         upper = record.upper()
+        if upper.startswith(("FUNCTION", "PARAMETER")) and re.search(r";\s*[^\s;]+\s+Y\b", upper):
+            raise ValueError(f"TDB {record.split()[1]} has multiple temperature ranges; piecewise expressions are unsupported")
 
         if upper.startswith("FUNCTION"):
             m = _parse_function(record)
@@ -50,10 +51,9 @@ def parse_tdb(tdb_path: str, phase: str | None = None) -> dict:
                 continue
             name, expr = m
             if name in functions:
-                warnings.warn(
-                    f"TDB: FUNCTION '{name}' has multiple temperature ranges — "
-                    f"keeping first expression only. DeltaG may be inaccurate "
-                    f"outside the first range's validity interval."
+                raise ValueError(
+                    f"TDB FUNCTION '{name}' has multiple temperature ranges; "
+                    "this parser cannot safely resolve piecewise expressions."
                 )
             else:
                 functions[name] = expr
@@ -61,6 +61,11 @@ def parse_tdb(tdb_path: str, phase: str | None = None) -> dict:
         elif upper.startswith("PARAMETER"):
             if m := _parse_parameter(record, phase):
                 key, expr = m
+                if key in params:
+                    raise ValueError(
+                        f"TDB PARAMETER '{key}' has multiple temperature ranges; "
+                        "this parser cannot safely resolve piecewise expressions."
+                    )
                 params[key] = expr
 
         elif upper.startswith("PHASE "):

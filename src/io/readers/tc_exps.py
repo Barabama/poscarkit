@@ -9,6 +9,7 @@ Column convention (single-sheet or after merge):
 """
 
 import re
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -25,29 +26,88 @@ def read_tc_exps(path: str, phase_hint: str | None = None) -> SOFData:
       - Multi-sheet XLSX: finds Y, G, X sheets by column patterns, aligns T.
       - Single-sheet XLSX/CSV: all columns in one table.
     """
+    source_sheet_names = None
     if path.endswith(".csv"):
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, float_precision="round_trip", skip_blank_lines=False)
         df.columns = [str(c).strip() for c in df.columns]
         df_y = df_g = df_h = df_s = df_x = df
     else:
-        xl = pd.ExcelFile(path)
-        if len(xl.sheet_names) > 1:
-            df_y = _find_and_read(xl, path, "Y(")
-            df_g = _find_and_read(xl, path, "G(")
-            df_h = _find_and_read(xl, path, "H(")
-            df_s = _find_and_read(xl, path, "S(")
-            df_x = _find_and_read(xl, path, "X(")
-        else:
-            df = pd.read_excel(path)
-            df.columns = [str(c).strip() for c in df.columns]
-            df_y = df_g = df_h = df_s = df_x = df
+        with pd.ExcelFile(path) as workbook:
+            sheets = pd.read_excel(workbook, sheet_name=None)
+        source_sheet_names = {}
+        for sheet, frame in sheets.items():
+            frame.columns = [str(column).strip() for column in frame.columns]
+            frame.attrs["sheet"] = sheet
+            for kind in ("Y", "G", "H", "S", "X"):
+                if any(column.upper().startswith(f"{kind}(") for column in frame.columns):
+                    if kind in source_sheet_names:
+                        raise ValueError(f"Multiple TC {kind} sheets require an explicit instance key")
+                    source_sheet_names[kind] = sheet
+        if "Y" not in source_sheet_names:
+            raise ValueError("Missing TC Y sheet")
+        df_y = sheets[source_sheet_names["Y"]]
+        df_g, df_h, df_s, df_x = (sheets.get(source_sheet_names.get(kind), df_y)
+                                  for kind in ("G", "H", "S", "X"))
 
-    phase = phase_hint or _detect_phase_from_columns(df_g)
-    phase = phase.upper()
+    phase_blocks = _phases_from_columns(df_y, df_g, df_h, df_s, df_x)
+    if phase_hint:
+        phase = phase_hint.upper()
+        if phase not in phase_blocks:
+            raise ValueError(
+                f"TC phase {phase!r} was not found; available phases: "
+                f"{', '.join(phase_blocks) or '(none)'}"
+            )
+    elif len(phase_blocks) == 1:
+        phase = phase_blocks[0]
+    elif len(phase_blocks) > 1:
+        raise ValueError(
+            f"Multiple TC phase blocks found: {', '.join(phase_blocks)}; "
+            "select one explicitly with --phase"
+        )
+    else:
+        raise ValueError("No TC phase blocks found in Y/G/H/S/X columns")
+
+    original_rows = np.arange(len(df_y))
+    if phase_hint and "phase_name" in df_y.columns:
+        phases = df_y["phase_name"].astype(str).str.strip().str.upper().to_numpy()
+        selected_rows = np.flatnonzero(phases == phase)
+        if not len(selected_rows):
+            raise ValueError(f"No TC source rows have phase_name={phase!r}")
+        original_y = df_y
+        df_y = df_y.iloc[selected_rows].reset_index(drop=True)
+        original_rows = selected_rows
+        for kind, table in (("G", df_g), ("H", df_h), ("S", df_s), ("X", df_x)):
+            if table is original_y:
+                if kind == "G":
+                    df_g = df_y
+                elif kind == "H":
+                    df_h = df_y
+                elif kind == "S":
+                    df_s = df_y
+                else:
+                    df_x = df_y
+            elif "phase_name" in table.columns:
+                table_phases = table["phase_name"].astype(str).str.strip().str.upper().to_numpy()
+                table = table.iloc[np.flatnonzero(table_phases == phase)].reset_index(drop=True)
+                if kind == "G":
+                    df_g = table
+                elif kind == "H":
+                    df_h = table
+                elif kind == "S":
+                    df_s = table
+                else:
+                    df_x = table
 
     site_ratios = get_site_ratios(phase)
 
-    T = _align_and_extract_T(df_y, df_g)
+    T = np.sort(df_y[_find_T_col(df_y)].to_numpy(dtype=float), kind="stable")
+    if len(np.unique(T)) != len(T):
+        for table, prefix in ((df_g, "G("), (df_h, "H("), (df_s, "S(")):
+            if table is not df_y and any(column.startswith(prefix) for column in table.columns):
+                if table.attrs.get("sheet") != df_y.attrs.get("sheet"):
+                    raise ValueError("Duplicate temperatures across TC sheets require an explicit instance key")
+    selected_y_rows = _T_indices(df_y, T)
+    source_rows = original_rows[selected_y_rows].tolist()
 
     try:
         composition = _extract_composition_from_x(df_x, phase)
@@ -55,7 +115,10 @@ def read_tc_exps(path: str, phase_hint: str | None = None) -> SOFData:
         # No X sheet — derive composition from Y site fractions + site ratios
         composition = _derive_composition_from_y(df_y, phase, site_ratios)
 
-    elements = sorted(composition.keys())
+    elements = sorted(set(composition) | {
+        match.group(1).upper() for column in df_y.columns
+        if (match := re.fullmatch(rf"Y\({re.escape(phase)},\s*(\w+)(?:#\d+)?\)", column, re.I))
+    })
 
     Y_subl = _extract_Y_columns(df_y, phase, elements, T)
 
@@ -74,56 +137,56 @@ def read_tc_exps(path: str, phase_hint: str | None = None) -> SOFData:
         G_real=G_real,
         H_real=H_real,
         S_real=S_real,
+        source_rows=source_rows,
+        source_phases=(df_y["phase_name"].iloc[selected_y_rows].astype(str).str.strip().tolist()
+                       if "phase_name" in df_y else None),
+        source_sheets=(
+            [source_sheet_names["Y"]] * len(source_rows)
+            if source_sheet_names is not None else None
+        ),
+        source_sheet_names=source_sheet_names,
+        source_columns={
+            "Y": [str(column) for column in df_y.columns],
+            "G": [str(column) for column in df_g.columns],
+        },
+        phase_selection="explicit" if phase_hint else "single-phase-auto",
     )
-
-
-def _find_and_read(xl: pd.ExcelFile, path: str, pattern: str) -> pd.DataFrame:
-    """Find a sheet whose columns contain the given pattern, and read it."""
-    for s in xl.sheet_names:
-        df = pd.read_excel(xl, sheet_name=s, nrows=0)
-        cols = [str(c).strip() for c in df.columns]
-        if any(pattern in c for c in cols):
-            result = pd.read_excel(path, sheet_name=s)
-            result.columns = [str(c).strip() for c in result.columns]
-            return result
-    # Fallback: return first sheet
-    df = pd.read_excel(path)
-    df.columns = [str(c).strip() for c in df.columns]
-    return df
 
 
 def _find_T_col(df: pd.DataFrame) -> str:
     for col in df.columns:
         if str(col).strip().upper() == "T":
             return col
-    return df.columns[0]
+    raise ValueError("Missing T column in TC table")
 
 
 def _T_indices(df: pd.DataFrame, T_common: np.ndarray) -> np.ndarray:
-    temperatures = np.round(df[_find_T_col(df)].values, 6)
-    indices = np.flatnonzero(np.isin(temperatures, T_common))
-    # T_common is sorted. Each input table must follow that same order, not
-    # its own row order, or SOFs and thermodynamic values get mislabeled.
-    return indices[np.argsort(temperatures[indices], kind="stable")]
+    temperatures = df[_find_T_col(df)].to_numpy(dtype=float)
+    if Counter(temperatures) != Counter(T_common):
+        raise ValueError("TC source temperature rows do not match across sheets")
+    used: Counter[float] = Counter()
+    indices = []
+    for temperature in T_common:
+        candidates = np.flatnonzero(temperatures == temperature)
+        occurrence = used[float(temperature)]
+        if occurrence >= len(candidates):
+            raise ValueError(
+                f"TC table has too few rows at T={temperature}; cannot align source rows safely"
+            )
+        indices.append(int(candidates[occurrence]))
+        used[float(temperature)] += 1
+    return np.asarray(indices, dtype=int)
 
 
-def _align_and_extract_T(
-    df_y: pd.DataFrame, df_g: pd.DataFrame
-) -> np.ndarray:
-    """Align T values between Y and G dataframes."""
-    t_y = df_y[_find_T_col(df_y)].values
-    t_g = df_g[_find_T_col(df_g)].values
-    common = np.intersect1d(np.round(t_y, 6), np.round(t_g, 6))
-    return np.sort(common)
-
-
-def _detect_phase_from_columns(df: pd.DataFrame) -> str:
-    """Extract phase name from G(PHASE) or H(PHASE) column headers."""
-    for col in df.columns:
-        m = re.match(r"[GH]\((\w+)\)", str(col), re.IGNORECASE)
-        if m:
-            return m.group(1).upper()
-    return "FCC"
+def _phases_from_columns(*tables: pd.DataFrame) -> list[str]:
+    """Return every phase identity represented in TC thermodynamic columns."""
+    phases = {
+        match.group(1).upper()
+        for table in tables
+        for column in table.columns
+        if (match := _RE_COL_HAS_PHASE.search(str(column)))
+    }
+    return sorted(phases)
 
 
 def _extract_composition_from_x(

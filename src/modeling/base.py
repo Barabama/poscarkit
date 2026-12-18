@@ -3,6 +3,8 @@
 import os
 import re
 import logging
+import warnings
+import uuid
 from copy import deepcopy
 from collections import Counter
 from collections.abc import Iterable
@@ -312,40 +314,60 @@ class SimplePoscar:
         else:
             lines = poscar.splitlines()
 
+        if len(lines) < 8:
+            raise ValueError("Invalid POSCAR: expected at least 8 header lines")
+
         # Read comment line
         comment = lines[0].strip()
         logging.info(f"Comment: {comment}")
 
         # Read scale factor
         scale = np.array(list(map(float, lines[1].strip().split())))
+        if scale.size not in (1, 3) or not np.isfinite(scale).all() or np.any(scale == 0):
+            raise ValueError("Invalid POSCAR scale: expected one or three finite nonzero values")
 
         # Read cell vectors
         cell = np.array([list(map(float, line.split())) for line in lines[2:5]])
+        if cell.shape != (3, 3) or not np.isfinite(cell).all() or abs(np.linalg.det(cell)) < 1e-12:
+            raise ValueError("Invalid POSCAR lattice: expected a finite non-singular 3x3 cell")
 
         # Apply scale factor to cell vectors
-        scale = scale if scale[0] >= 0.0 else np.cbrt(-1.0 * scale / np.linalg.det(cell))
+        if scale.size == 3 and np.any(scale < 0):
+            raise ValueError("Three POSCAR scales must be positive")
+        scale = scale if scale[0] >= 0.0 else np.cbrt(-scale / abs(np.linalg.det(cell)))
 
         cell *= scale  # Working for both one and three scale factors
 
         # Read symbols and counts
         symbols = lines[5].split()
-        counts = list(map(int, lines[6].split()))
+        counts = list(map(int, lines[6].partition("!")[0].split()))
         symbol_counts = []
         for symbol, count in zip(symbols, counts):
             symbol_counts.extend([symbol] * count)
 
         counts_total = sum(counts)
+        if not counts_total or len(symbols) != len(counts) or any(count < 0 for count in counts):
+            raise ValueError("Invalid POSCAR: symbol and atom-count columns do not match")
 
         # Check if selective dynamics is present
-        constrainted = "selective" in lines[7].lower()
+        constrainted = lines[7].strip().lower().startswith("s")
+        if len(lines) <= 7 + constrainted or not lines[7 + constrainted].strip():
+            raise ValueError("Invalid POSCAR: missing coordinate mode line")
 
         # Check coordinate type (Direct or Cartesian)
         coord_type = lines[7 + constrainted].strip().lower()[0]
+        if coord_type not in {"d", "c", "k"}:
+            raise ValueError(f"Invalid POSCAR coordinate mode: {lines[7 + constrainted].strip()!r}")
         is_direct = coord_type == "d"
 
         # Read atoms (coordinates, constraints, note)
         atom_list = []
         start_idx = 8 + constrainted
+        if len(lines) < start_idx + counts_total:
+            raise ValueError(
+                f"Truncated POSCAR: declared {counts_total} atoms but only "
+                f"{max(0, len(lines) - start_idx)} coordinate rows are present"
+            )
         for i, line in progress(
             enumerate(lines[start_idx : start_idx + counts_total]),
             counts_total,
@@ -353,11 +375,20 @@ class SimplePoscar:
         ):
             symbol = symbol_counts[i]
             parts = line.split()
+            if len(parts) < 3:
+                raise ValueError(f"Invalid POSCAR coordinate row {i + 1}: {line!r}")
             note, idx, meta = SimplePoscar._parse_comment(line)
 
             idx = idx if idx != -1 else i
-            coord = np.array(list(map(float, parts[:3])))
-            constr = parts[3:6] if constrainted else []
+            try:
+                coord = np.array(list(map(float, parts[:3])))
+            except ValueError as exc:
+                raise ValueError(f"Invalid POSCAR coordinate row {i + 1}: {line!r}") from exc
+            if not np.isfinite(coord).all():
+                raise ValueError(f"Invalid POSCAR coordinate row {i + 1}: non-finite coordinate")
+            constr = [flag.upper() for flag in parts[3:6]] if constrainted else []
+            if constrainted and (len(constr) != 3 or set(constr) - {"T", "F"}):
+                raise ValueError(f"Invalid selective dynamics flags at atom {i + 1}")
             note = note if note else symbol
             # f"{symbol}-#{idx + 1:0{len(str(count))}d}"
             # Apply scale factor to Cartesian coordinates
@@ -373,16 +404,19 @@ class SimplePoscar:
                     meta=meta,
                 )
             )
+        from src.modeling.sof_basis import _validate_poscar_tail
+
+        if _validate_poscar_tail(lines[start_idx + counts_total:], counts_total):
+            warnings.warn("Interpreted trailing numeric triples after a blank line as ion velocities", stacklevel=2)
         struct = Struct(cell=cell, is_direct=is_direct, atom_list=atom_list)
 
-        # Check for duplicates
         logging.info(f"Formatting struct: {struct}")
-        struct.remove_duplicates()
 
         # Switch to direct coordinates
         logging.info(f"Switching to direct coordinates: {struct}")
         is_direct = True
-        struct.get_coords(is_direct)
+        if not np.isfinite(struct.get_coords(is_direct)).all():
+            raise ValueError("Non-finite scaled coordinates")
 
         return struct
 
@@ -403,9 +437,11 @@ class SimplePoscar:
             is_direct: Whether to write in direct coordinates. Defaults to True
             constrainted: Whether to write constrainted POSCAR file. Defaults to True
         """
-        # Check for duplicates
+        poscar = Path(poscar)
+        if os.path.lexists(poscar):
+            raise FileExistsError(f"Refusing to overwrite existing POSCAR: {poscar}")
+
         logging.info(f"Formatting struct: {struct}")
-        struct.remove_duplicates()
 
         lines = []
 
@@ -425,14 +461,17 @@ class SimplePoscar:
         lines.append(" " + " ".join(f"{c:>3d}" for c in counts))
 
         # Write if selective dynamics are present
-        if constrainted and any(a.constr for a in struct):
+        constrainted = constrainted and any(atom.constr for atom in struct)
+        if constrainted:
             lines.append("Selective dynamics")
 
         # Write direct or cartesian coordinates
         s = "Direct" if is_direct else "Cartesian"
         logging.info(f"Switching to {s.lower()} coordinates")
         lines.append(s)
-        struct.get_coords(is_direct)
+        coords = struct.get_coords(is_direct)
+        if coords.shape != (len(struct), 3) or not np.isfinite(coords).all():
+            raise ValueError("POSCAR requires finite 3D positions")
 
         # Sort by symbol first, then by shuffle-order meta within each symbol
         struct.atom_list.sort(key=lambda a: (
@@ -445,8 +484,8 @@ class SimplePoscar:
         for atom in progress(struct, len(struct), desc="Writing atoms"):
             coord_str = " " + " ".join(f"{c:19.16f}" for c in atom.coord)
             constr_str = (
-                " " + " ".join(c for c in atom.constr)
-                if constrainted and atom.constr is not None
+                " " + " ".join(atom.constr or ["T", "T", "T"])
+                if constrainted
                 else ""
             )
             meta = atom.meta if atom.meta is not None else ""
@@ -456,8 +495,35 @@ class SimplePoscar:
 
         # Write POSCAR file
         logging.info(f"Writing POSCAR: {poscar}")
-        with open(poscar, "w") as f:
-            f.write("\n".join(lines) + "\n")
+        staging = None
+        try:
+            for _ in range(100):
+                candidate = poscar.parent / f".{poscar.name}.{uuid.uuid4().hex}.tmp"
+                try:
+                    descriptor = os.open(
+                        candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666
+                    )
+                except FileExistsError:
+                    continue
+                staging = candidate
+                break
+            else:
+                raise FileExistsError(f"Could not reserve a staging file for {poscar}")
+
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as f:
+                f.write("\n".join(lines) + "\n")
+            try:
+                os.link(staging, poscar)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing POSCAR: {poscar}"
+                ) from exc
+        finally:
+            if staging is not None:
+                try:
+                    staging.unlink()
+                except FileNotFoundError:
+                    pass
 
     @staticmethod
     def struct2atoms(struct: Struct) -> Atoms:
@@ -557,6 +623,11 @@ class SimplePoscar:
         merged_struct = SimplePoscar.read_poscar(poscars[0])
         for poscar in poscars[1:]:
             struct = SimplePoscar.read_poscar(poscar)
+            if not np.allclose(merged_struct.cell, struct.cell, atol=1e-8, rtol=0):
+                raise ValueError(
+                    f"Cannot merge POSCARs with different cells: {poscars[0]} and {poscar}. "
+                    "Transform structures to a common cell explicitly first."
+                )
             merged_struct = merged_struct.copy(
                 atom_list=merged_struct.atom_list + struct.atom_list
             )

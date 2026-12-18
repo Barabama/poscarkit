@@ -19,6 +19,7 @@ def run_thermo(
     tdb_path: str,
     name: str = "thermo",
     outdir: str = "output",
+    phase: str | None = None,
 ) -> tuple[Path, Path]:
     """Read SOF data and TDB, compute Sconf + DeltaG, save results.
 
@@ -45,7 +46,9 @@ def run_thermo(
         logging.info(f"  Phase {p}: {r} ({len(r)} sublattices)")
 
     logging.info(f"Reading data: {data_path}")
-    ir = read_ir(data_path)
+    ir = read_ir(data_path, phase_hint=phase)
+    if ir.source_phases and any(label.upper() != ir.phase for label in ir.source_phases):
+        raise ValueError("Thermo requires a single source phase per calculation")
 
     tdb_ratios = tdb_data.get("phase_ratios", {})
     if tdb_ratios:
@@ -85,7 +88,10 @@ def run_thermo(
     logging.info(f"  DeltaG_random range: {G_random[0]:.2f} ~ {G_random[-1]:.2f} J/mol")
 
     # S_random(T), H_random(T) via numerical differentiation of G_random
-    dG_dT = np.gradient(G_random, ir.T)
+    temperatures, first, reverse = np.unique(ir.T, return_index=True, return_inverse=True)
+    if len(temperatures) < 2:
+        raise ValueError("Thermodynamic derivatives require at least two distinct temperatures")
+    dG_dT = np.gradient(G_random[first], temperatures)[reverse]
     S_random = -dG_dT  # total entropy (includes configurational + vibrational + magnetic)
     H_random = G_random + ir.T * S_random
 
@@ -126,6 +132,11 @@ def _save_csv(
     df = pd.DataFrame(
         {
             "T (K)": ir.T,
+            "source_path": str(Path(ir.source_path).resolve()),
+            "source_sheet": ir.source_sheets or [None] * ir.n_points,
+            "source_row": np.asarray(ir.source_rows or list(range(ir.n_points))) + 1,
+            "phase": ir.phase,
+            "phase_selection": f"{ir.phase_selection or 'auto'}: {ir.phase}",
             "DeltaG_f_real (J/mol-atom)": ir.G_real if ir.G_real is not None else nan_arr,
             "DeltaG_f_random (J/mol-atom)": G_random,
             "DeltaH_f_real (J/mol-atom)": ir.H_real if ir.H_real is not None else nan_arr,
@@ -137,7 +148,7 @@ def _save_csv(
         }
     )
     fpath = outdir / f"Thermo_{comp_str}.csv"
-    df.to_csv(fpath, index=False)
+    df.to_csv(fpath, index=False, mode="x")
     return fpath
 
 

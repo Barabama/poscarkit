@@ -1,0 +1,8 @@
+# Development-only material is not part of the distributed package.
+# scripts/ holds legacy/manual analysis front ends; tests/ is run from a
+# source checkout or the release CI environment, not from an sdist install.
+prune scripts
+prune tests
+
+global-exclude __pycache__
+global-exclude *.py[cod]

@@ -18,10 +18,15 @@ from src.io.ir import SOFData, get_site_ratios
 
 def read_pandat(path: str, phase_hint: str | None = None) -> SOFData:
     """Read Pandat flat table (CSV or XLSX) into SOFData."""
+    source_sheet = None
     if path.endswith(".csv"):
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, float_precision="round_trip", skip_blank_lines=False)
     else:
-        df = pd.read_excel(path)
+        with pd.ExcelFile(path) as workbook:
+            if len(workbook.sheet_names) != 1:
+                raise ValueError("Pandat format requires one sheet per source file")
+            source_sheet = workbook.sheet_names[0]
+            df = pd.read_excel(workbook, sheet_name=source_sheet)
     df.columns = [str(c).strip() for c in df.columns]
 
     phase = _detect_phase(df)
@@ -34,7 +39,10 @@ def read_pandat(path: str, phase_hint: str | None = None) -> SOFData:
     T = df["T"].values.astype(float)
 
     composition = _extract_composition(df)
-    elements = sorted(composition.keys())
+    elements = sorted(set(composition) | {
+        match.group(1).upper() for column in df.columns
+        if (match := re.fullmatch(rf"y\((\w+)#\d+@{re.escape(phase)}\)", column, re.I))
+    })
 
     Y_subl = _extract_Y_columns(df, phase, elements)
 
@@ -53,6 +61,12 @@ def read_pandat(path: str, phase_hint: str | None = None) -> SOFData:
         G_real=G_real,
         H_real=H_real,
         S_real=S_real,
+        source_rows=list(range(len(T))),
+        source_sheets=[source_sheet] * len(T),
+        source_sheet_names={"SOF": source_sheet} if source_sheet else None,
+        source_columns={"SOF": [str(column) for column in df.columns]},
+        source_phases=df["phase_name"].astype(str).str.strip().tolist() if "phase_name" in df else None,
+        phase_selection="explicit" if phase_hint else "detected",
     )
 
 

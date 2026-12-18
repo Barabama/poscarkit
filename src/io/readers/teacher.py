@@ -22,10 +22,15 @@ _RE_ELEM = re.compile(r"^([A-Z][A-Z]?)(?:#(\d+))?$")
 
 def read_teacher(path: str, phase_hint: str | None = None) -> SOFData:
     """Read teacher flat table (CSV or XLSX) into SOFData."""
+    source_sheet = None
     if path.endswith(".csv"):
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, float_precision="round_trip", skip_blank_lines=False)
     else:
-        df = pd.read_excel(path)
+        with pd.ExcelFile(path) as workbook:
+            if len(workbook.sheet_names) != 1:
+                raise ValueError("Teacher format requires one sheet per source file")
+            source_sheet = workbook.sheet_names[0]
+            df = pd.read_excel(workbook, sheet_name=source_sheet)
     df.columns = [str(c).strip() for c in df.columns]
 
     phase = (phase_hint or "FCC").upper()
@@ -52,6 +57,12 @@ def read_teacher(path: str, phase_hint: str | None = None) -> SOFData:
         G_real=G_real,
         H_real=H_real,
         S_real=S_real,
+        source_rows=list(range(len(T))),
+        source_sheets=[source_sheet] * len(T),
+        source_sheet_names={"SOF": source_sheet} if source_sheet else None,
+        source_columns={"SOF": [str(column) for column in df.columns]},
+        source_phases=df["phase_name"].astype(str).str.strip().tolist() if "phase_name" in df else None,
+        phase_selection="explicit" if phase_hint else "default",
     )
 
 

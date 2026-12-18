@@ -4,8 +4,8 @@ import sys
 import argparse
 import logging
 import tomllib
-import traceback
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from src.modeling.base import SimplePoscar
@@ -360,6 +360,7 @@ def cmd_thermo(args: argparse.Namespace) -> int:
         tdb_path=str(tdb_path),
         name=name,
         outdir=str(outdir),
+        phase=getattr(args, "phase", None),
     )
 
     logging.info(f"Results saved: {csv_path}, {png_path}")
@@ -401,6 +402,8 @@ def cmd_import_to_model(args: argparse.Namespace) -> int:
         sqs_engine=getattr(args, "sqs_engine", None),
         nneigh=getattr(args, "nneigh", None),
         compare_methods=getattr(args, "compare_methods", False),
+        temperature_policy=getattr(args, "temperature_policy", "exact"),
+        source_row=getattr(args, "source_row", None),
     )
     logging.info(f"Import-to-model completed. Files: {len(results)}")
     return 0
@@ -452,48 +455,97 @@ def cmd_surface(args: argparse.Namespace) -> int:
         return 1
 
 
+def _append_input_diagnostics(report, diagnostics):
+    for message in dict.fromkeys(diagnostics):
+        print(f"Warning: {message}", file=sys.stderr)
+        report["warnings"].append(message)
+
+
 def cmd_sof_infer(args: argparse.Namespace) -> int:
     import json
 
-    from src.modeling.site_geometry import SiteTemplate
-    from src.modeling.sof_infer import infer_sof, read_poscar_struct
-
     input_path = Path(args.input)
-    template_path = Path(args.template)
+    method = args.method or ("template" if args.template else "basis")
     output_path = Path(args.out) if args.out else input_path.with_name(input_path.name + ".sof-inference.json")
     try:
-        protected_inputs = [input_path, template_path]
+        if method == "template" and not args.template:
+            raise ValueError("--method template requires --template SITE_TEMPLATE.json")
+        if method == "basis" and args.template:
+            raise ValueError(
+                "--template is only valid with --method template; the basis method "
+                "accepts --origin, --basis-offset, or --reference-poscar"
+            )
+        if method == "basis" and args.target:
+            raise ValueError("--target is only valid with --method template")
+        if method == "template" and (args.origin or args.basis_offset or args.reference_poscar):
+            raise ValueError(
+                "--origin/--basis-offset/--reference-poscar are only valid with "
+                "--method basis; the template carries its own explicit origin"
+            )
+        protected_inputs = [input_path]
+        if args.template:
+            protected_inputs.append(Path(args.template))
+        if args.reference_poscar:
+            protected_inputs.append(Path(args.reference_poscar))
         if args.target:
             protected_inputs.append(Path(args.target))
         if any(output_path.resolve() == path.resolve() for path in protected_inputs):
             raise ValueError("--out must not overwrite the structure, template, or target input file")
-        template = SiteTemplate.read_json(template_path)
-        target = None
-        if args.target:
-            with Path(args.target).open(encoding="utf-8") as stream:
-                target = json.load(stream)
-            if not isinstance(target, dict):
-                raise ValueError("target JSON root must be an object keyed by group")
-        struct = read_poscar_struct(input_path)
-        report = infer_sof(
-            struct,
-            template,
-            target=target,
-            distance_tolerance=args.distance_tolerance,
-            cell_tolerance=args.cell_tolerance,
-            ambiguity_tolerance=args.ambiguity_tolerance,
-        )
+        diagnostics = []
+        if method == "basis":
+            from src.modeling.sof_basis import infer_basis_report, read_poscar, supercell_shape
+
+            labels, lattice, _cartesian, fractional = read_poscar(input_path, diagnostics=diagnostics)
+            shape = supercell_shape(len(labels), per_cell=4)
+            report = infer_basis_report(
+                labels,
+                lattice,
+                fractional,
+                shape,
+                origin=args.origin,
+                basis_offset=args.basis_offset,
+                reference_poscar=args.reference_poscar,
+                origin_tolerance=args.origin_tolerance,
+                reference_tolerance=args.reference_tolerance,
+                distance_tolerance=args.distance_tolerance,
+                ambiguity_tolerance=args.ambiguity_tolerance,
+                require_origin=args.require_origin,
+                input_path=input_path,
+                diagnostics=diagnostics,
+            )
+        else:
+            from src.modeling.site_geometry import SiteTemplate
+            from src.modeling.sof_infer import infer_sof, read_poscar_struct
+
+            template = SiteTemplate.read_json(args.template)
+            target = None
+            if args.target:
+                with Path(args.target).open(encoding="utf-8") as stream:
+                    target = json.load(stream)
+                if not isinstance(target, dict):
+                    raise ValueError("target JSON root must be an object keyed by group")
+            struct = read_poscar_struct(input_path, diagnostics=diagnostics)
+            report = infer_sof(
+                struct,
+                template,
+                target=target,
+                distance_tolerance=args.distance_tolerance,
+                cell_tolerance=args.cell_tolerance,
+                ambiguity_tolerance=args.ambiguity_tolerance,
+            )
+        _append_input_diagnostics(report, diagnostics)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"SOF inference method: {method}")
         print(f"SOF inference status: {report['status']}")
         print(f"Report saved: {output_path}")
         if report["status"] == "ok":
             for group, values in report["groups"].items():
                 print(f"{group}: {values['counts']}  fractions={values['fractions']}")
-            return 0
         for warning in report["warnings"]:
-            print(f"Diagnostic: {warning}")
-        return 2
+            if warning not in diagnostics:
+                print(f"Diagnostic: {warning}")
+        return 0 if report["status"] == "ok" else 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         logging.error(str(exc))
         return 1
@@ -503,17 +555,26 @@ def cmd_sro(args: argparse.Namespace) -> int:
     import csv
     import json
 
+    from src.cli.sro_output import check_sro_outputs, publish_sro_outputs
     from src.modeling.site_geometry import SiteTemplate
     from src.modeling.sof_infer import read_poscar_struct
     from src.modeling.sro import calculate_sro
 
     input_paths = [Path(path) for path in args.input]
     output_dir = Path(args.outdir)
+    staging = None
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         template = SiteTemplate.read_json(args.template) if args.template else None
         if len({path.name for path in input_paths}) != len(input_paths):
             raise ValueError("Input files must have distinct base names when written to one output directory")
+        expected = [
+            output_dir / f"{path.name}.sro.{extension}"
+            for path in input_paths for extension in ("json", "csv")
+        ]
+        check_sro_outputs(expected)
+        staging = TemporaryDirectory(prefix=".sro-", dir=output_dir)
+        staging_dir = Path(staging.name)
         exit_code = 0
         csv_fields = [
             "record_type", "shell", "cumulative_neighbor_start", "cumulative_neighbor_stop",
@@ -524,10 +585,11 @@ def cmd_sro(args: argparse.Namespace) -> int:
             "alpha", "image_translation", "distance_angstrom", "directed", "status", "diagnostic",
         ]
         for input_path in input_paths:
-            json_path = output_dir / f"{input_path.name}.sro.json"
-            csv_path = output_dir / f"{input_path.name}.sro.csv"
+            json_path = staging_dir / f"{input_path.name}.sro.json"
+            csv_path = staging_dir / f"{input_path.name}.sro.csv"
+            diagnostics = []
             try:
-                struct = read_poscar_struct(input_path)
+                struct = read_poscar_struct(input_path, diagnostics=diagnostics)
                 report = calculate_sro(
                     struct,
                     args.nneigh,
@@ -537,6 +599,7 @@ def cmd_sro(args: argparse.Namespace) -> int:
                     ambiguity_tolerance=args.ambiguity_tolerance,
                     distance_tie_tolerance=args.distance_tie_tolerance,
                 )
+                _append_input_diagnostics(report, diagnostics)
                 json_path.write_text(
                     json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                     encoding="utf-8",
@@ -592,10 +655,14 @@ def cmd_sro(args: argparse.Namespace) -> int:
                             "pair_count": record["pair_count"],
                             "image_translation": json.dumps(record["image_translation"]), "directed": True,
                         })
-                print(f"{input_path}: {report['status']} -> {json_path}, {csv_path}")
+                print(
+                    f"{input_path}: {report['status']} -> "
+                    f"{output_dir / json_path.name}, {output_dir / csv_path.name}"
+                )
                 if report["status"] != "ok":
                     for warning in report.get("warnings", []):
-                        print(f"Diagnostic: {warning}")
+                        if warning not in diagnostics:
+                            print(f"Diagnostic: {warning}")
                     exit_code = 2
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 diagnostic = {
@@ -605,7 +672,7 @@ def cmd_sro(args: argparse.Namespace) -> int:
                         else "input_structure_actual_geometry"
                     ),
                     "cumulative_neighbor_boundaries": list(args.nneigh),
-                    "warnings": [str(exc)],
+                    "warnings": [str(exc), *diagnostics],
                 }
                 json_path.write_text(
                     json.dumps(diagnostic, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
@@ -620,10 +687,14 @@ def cmd_sro(args: argparse.Namespace) -> int:
                     })
                 logging.error(f"{input_path}: {exc}")
                 exit_code = 1
+        publish_sro_outputs(list(staging_dir.iterdir()), output_dir)
         return exit_code
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         logging.error(str(exc))
         return 1
+    finally:
+        if staging is not None:
+            staging.cleanup()
 
 
 def main() -> int:
@@ -700,7 +771,7 @@ def main() -> int:
         "-s",
         type=int,
         nargs="+",
-        help="Seeds for shuffle or SOF-SQS-v2 (e.g., 1 2 3)",
+        help="Seeds for shuffle or SOF-SQS-v2; unsupported by legacy v1 (e.g., 1 2 3)",
     )
     parser_modeling.add_argument(
         "--batch-size",
@@ -1085,6 +1156,17 @@ def main() -> int:
         help="Temperatures to import (space-separated, e.g. 473 873 1273)",
     )
     parser_import.add_argument(
+        "--temperature-policy",
+        choices=["exact", "nearest"],
+        default="exact",
+        help="Temperature row selection (default: exact; nearest is an explicit fallback)",
+    )
+    parser_import.add_argument(
+        "--source-row",
+        type=int,
+        help="Select one 1-based data row when the requested temperature occurs more than once",
+    )
+    parser_import.add_argument(
         "--sublattice-map",
         type=str,
         help="Override CALPHAD to Wyckoff mapping (e.g. '1:1a,2:3c')",
@@ -1116,7 +1198,8 @@ def main() -> int:
         "--outdir", type=str, default="output", help="Output directory"
     )
     parser_import.add_argument(
-        "--seeds", type=int, nargs="+", help="Seeds for shuffle or SOF-SQS-v2"
+        "--seeds", type=int, nargs="+",
+        help="Seeds for shuffle or SOF-SQS-v2; unsupported by legacy v1",
     )
     parser_import.add_argument(
         "--batch-size",
@@ -1175,21 +1258,54 @@ def main() -> int:
         default="output",
         help="Output directory (default: output)",
     )
+    parser_thermo.add_argument(
+        "--phase", type=str,
+        help="Explicit phase selection when TC/Pandat input contains multiple phases",
+    )
     parser_thermo.set_defaults(func=cmd_thermo)
 
     parser_infer = subparsers.add_parser(
-        "sof-infer", help="Infer sublattice occupancies from POSCAR/CONTCAR and a site template"
+        "sof-infer",
+        help="Infer sublattice occupancies with the basis or template method",
+        description=(
+            "Infer per-sublattice site-occupancy fractions from a POSCAR/CONTCAR. "
+            "--method basis (default) assigns atoms to FCC 1a/3c by nearest basis "
+            "site and needs --origin, --basis-offset, or --reference-poscar for "
+            "absolute labels. --method template maps atoms one-to-one to an "
+            "explicit SiteTemplate JSON and is the only method for non-cubic cells."
+        ),
+        epilog=(
+            "Methods do not fall back to each other. Relative basis clusters are "
+            "reported (with a warning) when no origin source is supplied; "
+            "--require-origin rejects that case."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser_infer.add_argument("--input", required=True, help="POSCAR or CONTCAR path")
-    parser_infer.add_argument("--template", required=True, help="Site template JSON")
-    parser_infer.add_argument("--target", help="Optional group-to-element SOF JSON")
+    parser_infer.add_argument("--method", choices=("basis", "template"),
+                              help="Assignment algorithm (default: template if --template is given, else basis)")
+    parser_infer.add_argument("--template", help="Site template JSON (required for --method template)")
+    parser_infer.add_argument("--target", help="Optional group-to-element SOF JSON (template method only)")
     parser_infer.add_argument("--out", help="Output report JSON (default: <input>.sof-inference.json)")
+    origin_group = parser_infer.add_mutually_exclusive_group()
+    origin_group.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"),
+                              help="Basis method: observed 1a origin in folded unit-cell fractional coordinates")
+    origin_group.add_argument("--basis-offset", nargs=3, type=float, metavar=("X", "Y", "Z"),
+                              help="Basis method: alias for --origin")
+    parser_infer.add_argument("--reference-poscar",
+                              help="Basis method: canonical unshifted POSCAR with the same atom order")
+    parser_infer.add_argument("--origin-tolerance", type=float, default=0.5,
+                              help="Basis method: center-to-reference tolerance in angstrom (default: 0.5)")
+    parser_infer.add_argument("--reference-tolerance", type=float, default=1.0,
+                              help="Basis method: max/99th-percentile paired residual tolerance in angstrom (default: 1.0)")
+    parser_infer.add_argument("--require-origin", action="store_true",
+                              help="Basis method: reject inputs without --origin/--basis-offset/--reference-poscar")
     parser_infer.add_argument("--distance-tolerance", type=float, default=0.35,
-                              help="Maximum atom-to-template distance in angstrom (default: 0.35)")
+                              help="Maximum atom-to-site distance in angstrom (default: 0.35)")
     parser_infer.add_argument("--cell-tolerance", type=float, default=0.05,
-                              help="Maximum lattice-vector difference in angstrom (default: 0.05)")
+                              help="Template method: maximum lattice-vector difference in angstrom (default: 0.05)")
     parser_infer.add_argument("--ambiguity-tolerance", type=float, default=0.01,
-                              help="Allowed per-atom cost gap for an alternate complete mapping, in angstrom (default: 0.01)")
+                              help="Ambiguity gap in angstrom (basis: two nearest sites, template: alternate mapping)")
     parser_infer.set_defaults(func=cmd_sof_infer)
 
     parser_sro = subparsers.add_parser(
@@ -1256,7 +1372,6 @@ def main() -> int:
         return 130
     except Exception as e:
         logging.error(f"Error: {e}")
-        traceback.print_exc()
         return 1
 
 

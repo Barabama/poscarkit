@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, product
 import hashlib
 import json
 import math
@@ -127,6 +127,29 @@ def _largest_remainder(raw: np.ndarray, total: int) -> np.ndarray:
     return values
 
 
+def _joint_rounding(raw, capacities, allowed):
+    """Enumerate supported floor/ceil assignments (at most 35² for two groups)."""
+    choices = []
+    for row, capacity, support in zip(raw, capacities, allowed, strict=True):
+        lower = np.floor(row).astype(int)
+        residual = int(capacity - lower.sum())
+        options = []
+        for selected in combinations(np.flatnonzero(support & (row > lower)), residual):
+            counts = lower.copy()
+            counts[list(selected)] += 1
+            options.append(counts)
+        if not options:
+            raise ValueError("No supported rounding meets the group capacity")
+        choices.append(options)
+
+    def objective(rows):
+        deviation = np.asarray(rows) - raw
+        loss = np.square(deviation).sum() + np.square(deviation.sum(axis=0)).sum()
+        return float(loss), tuple(-value for row in rows for value in row)
+
+    return np.asarray(min(product(*choices), key=objective))
+
+
 def integerize_targets(
     groups: list[str],
     elements: list[str],
@@ -135,7 +158,7 @@ def integerize_targets(
     strict_total_counts: dict[str, int] | None = None,
     factors: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
-    """Jointly round group occupancies and whole-cell composition by min-cost flow."""
+    """Round supported occupancies jointly, using fixed-margin flow for strict totals."""
     group_count = len(groups)
     element_count = len(elements)
     capacities = np.bincount(group_labels, minlength=group_count)
@@ -157,13 +180,31 @@ def integerize_targets(
                 raise ValueError(f"strict total count for {element} must be an integer, received {count!r}")
         requested_total = np.asarray([strict_total_counts.get(element, 0) for element in elements], dtype=int)
     else:
-        requested_total = _largest_remainder(raw_total, int(capacities.sum()))
+        allocation = _joint_rounding(raw, capacities, allowed)
+        requested_total = allocation.sum(axis=0)
     if np.any(requested_total < 0) or requested_total.sum() != capacities.sum():
         raise ValueError(
             f"strict total counts must be nonnegative and sum to {int(capacities.sum())}; "
             f"received {dict(zip(elements, requested_total.tolist(), strict=True))}"
         )
-    # Parallel unit-capacity group-to-element arcs have convex squared-error costs.
+    if strict_total_counts is not None:
+        allocation = _strict_allocation(groups, elements, raw, capacities, allowed, requested_total, factors)
+    if not np.array_equal(allocation.sum(axis=1), capacities) or not np.array_equal(allocation.sum(axis=0), requested_total):
+        raise RuntimeError("Integer SOF rounding did not preserve the requested margins")
+    return {
+        "counts": allocation,
+        "capacities": capacities,
+        "raw_group_counts": raw,
+        "raw_total_counts": raw_total,
+        "requested_total_counts": requested_total,
+        "total_count_delta": requested_total - _largest_remainder(raw_total, int(capacities.sum())),
+        "strict_total_counts": strict_total_counts is not None,
+    }
+
+
+def _strict_allocation(groups, elements, raw, capacities, allowed, requested_total, factors):
+    group_count, element_count = raw.shape
+    raw_total = raw.sum(axis=0)
     variables: list[tuple[int, int, int]] = []
     costs: list[float] = []
     for group_index in range(group_count):
@@ -211,20 +252,10 @@ def integerize_targets(
             f"group capacities={dict(zip(groups, capacities.tolist(), strict=True))}. "
             "Use a compatible --strict-total-counts composition or increase the supercell factors."
         )
-    allocation = np.zeros((group_count, element_count), dtype=int)
+    allocation = np.zeros_like(raw, dtype=int)
     for value, (group_index, element_index, _) in zip(result.x, variables, strict=True):
         allocation[group_index, element_index] += int(round(value))
-    if not np.array_equal(allocation.sum(axis=1), capacities) or not np.array_equal(allocation.sum(axis=0), requested_total):
-        raise RuntimeError("Integer SOF rounding did not preserve the requested margins")
-    return {
-        "counts": allocation,
-        "capacities": capacities,
-        "raw_group_counts": raw,
-        "raw_total_counts": raw_total,
-        "requested_total_counts": requested_total,
-        "total_count_delta": requested_total - _largest_remainder(raw_total, int(capacities.sum())),
-        "strict_total_counts": strict_total_counts is not None,
-    }
+    return allocation
 
 
 @dataclass
@@ -677,7 +708,12 @@ def generate_comparison(
         "groups": groups,
         "elements": elements,
         "integerization": {
-            "policy": "joint_minimum_squared_deviation_with_fixed_group_capacity_and_whole_cell_counts",
+            "policy": ("fixed_total_minimum_group_squared_error_highs" if integerized["strict_total_counts"]
+                       else "supported_floor_ceil_minimum_group_plus_total_squared_error"),
+            "tie_break": ("HiGHS fixed variable order" if integerized["strict_total_counts"]
+                          else "lexicographically largest counts in group then element order"),
+            "group_count_errors": (counts - integerized["raw_group_counts"]).tolist(),
+            "total_count_errors": dict(zip(elements, (counts.sum(axis=0) - integerized["raw_total_counts"]).tolist(), strict=True)),
             "strict_total_counts": integerized["strict_total_counts"],
             "group_capacities": dict(zip(groups, integerized["capacities"].tolist(), strict=True)),
             "raw_group_counts": integerized["raw_group_counts"].tolist(),
@@ -700,6 +736,10 @@ def generate_comparison(
         },
         "runs": runs,
         "duplicates": {
+            "scope": "report only within this template and source run; all candidates retained",
+            "symprec_angstrom": 1e-5,
+            "angle_tolerance": -1.0,
+            "site_permutations": [permutation.tolist() for permutation in symmetry_permutations],
             "configuration_hash": "SHA-256 of species labels in stable template-site order",
             "symmetry_hash": "SHA-256 of the lexicographically smallest occupancy over group-preserving spglib operations",
             "symmetry_operations": len(symmetry_permutations),

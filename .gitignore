@@ -151,3 +151,6 @@ data/
 out*/
 conf*.toml
 ref*/
+
+# Local build-verification output and generated package artifacts
+.build-check*/

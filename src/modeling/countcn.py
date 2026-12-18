@@ -1,13 +1,16 @@
 # src/modeling/countcn.py
 
 import os
+import ctypes
+import errno
 import logging
-import shutil
+import sys
 from pathlib import Path
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import product
 from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -16,6 +19,43 @@ from ase.neighborlist import NeighborList, natural_cutoffs
 
 from src.modeling.base import Atom, Struct, SimplePoscar
 from src.utils.progress import progress
+
+
+def _rename_directory_exclusive(staging: Path, target: Path) -> None:
+    if os.name == "nt":
+        os.rename(staging, target)
+        return
+    if not sys.platform.startswith("linux"):
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic no-replace directory publication is unsupported on this platform",
+            str(target),
+        )
+
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic no-replace directory publication is unavailable",
+            str(target),
+        )
+    renameat2.argtypes = [
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        -100,
+        os.fsencode(staging),
+        -100,
+        os.fsencode(target),
+        1,
+    )
+    if result == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number in (errno.EEXIST, errno.ENOTEMPTY):
+        raise FileExistsError(error_number, os.strerror(error_number), str(target))
+    raise OSError(error_number, os.strerror(error_number), str(target))
 
 
 @dataclass
@@ -107,13 +147,25 @@ class CNCounter:
         inv_cell = np.linalg.inv(cell)
         n = len(coords)
         dists = []
+        reciprocal_norms = np.linalg.norm(inv_cell, axis=0)
         for i in range(n):
-            diff = coords[i] - coords[i + 1 :]
-            diff_frac = diff @ inv_cell
-            diff_frac -= np.round(diff_frac)
-            diff_mic = diff_frac @ cell
-            dists.append(np.linalg.norm(diff_mic, axis=1))
-        return np.concatenate(dists) if dists else np.array([])
+            for j in range(i + 1, n):
+                fractional_delta = (coords[j] - coords[i]) @ inv_cell
+                initial_shift = -np.rint(fractional_delta)
+                initial_vector = (fractional_delta + initial_shift) @ cell
+                best = float(np.linalg.norm(initial_vector))
+                radii = best * reciprocal_norms + 1e-12
+                ranges = [
+                    range(
+                        int(np.ceil(-fractional_delta[axis] - radii[axis])),
+                        int(np.floor(-fractional_delta[axis] + radii[axis])) + 1,
+                    )
+                    for axis in range(3)
+                ]
+                shifts = np.asarray(list(product(*ranges)), dtype=float)
+                vectors = (fractional_delta[None, :] + shifts) @ cell
+                dists.append(float(np.linalg.norm(vectors, axis=1).min()))
+        return np.asarray(dists, dtype=float) if dists else np.array([])
 
     def _replicate_atoms(
         self, coords: np.ndarray, cell: np.ndarray, cutoff: float
@@ -126,10 +178,9 @@ class CNCounter:
         """
         n_atoms = len(coords)
         # Compute how many replicas are needed in each direction
-        cell_lengths = np.linalg.norm(cell, axis=1)
-        n_replicas = np.ceil(cutoff / cell_lengths).astype(int)
-        # Limit to 1 replica per direction for performance
-        n_replicas = np.clip(n_replicas, 1, 1)
+        reciprocal_norms = np.linalg.norm(np.linalg.inv(cell), axis=0)
+        n_replicas = np.ceil(cutoff * reciprocal_norms).astype(int) + 1
+        n_replicas = np.maximum(n_replicas, 1)
 
         all_coords = [coords]
         index_maps = [np.arange(n_atoms)]
@@ -174,6 +225,7 @@ class CNCounter:
         cutoff = cutoff * cutoff_mult
 
         if pbc:
+            coords = np.mod(coords @ np.linalg.inv(cell), 1.0) @ cell
             expanded_coords, index_map = self._replicate_atoms(coords, cell, cutoff)
             tree = KDTree(expanded_coords)
         else:
@@ -189,23 +241,22 @@ class CNCounter:
             nn_map = defaultdict(list)
 
             if pbc:
-                # Deduplicate periodic images: keep only the closest image per original atom
-                best_dist: dict[int, float] = {}
                 for j in indices:
-                    orig_j = int(index_map[j])
-                    if orig_j == i:
+                    if j == i:
                         continue
+                    orig_j = int(index_map[j])
                     diff = expanded_coords[j] - coord
                     dist = np.linalg.norm(diff)
-                    if dist < 0.1:
-                        continue
-                    if orig_j not in best_dist or dist < best_dist[orig_j]:
-                        best_dist[orig_j] = float(dist)
-                for orig_j, dist in best_dist.items():
+                    if dist <= 1e-8:
+                        raise ValueError(f"Periodic overlap between atoms {i} and {orig_j}")
                     if dist > cutoff:
                         continue
                     atom_nb = struct[orig_j]
-                    nn_map[atom_nb.symbol].append(atom_nb)
+                    nn_map[atom_nb.symbol].append(Atom(
+                        index=atom_nb.index, symbol=atom_nb.symbol,
+                        coord=atom_ct.coord + diff, constr=atom_nb.constr,
+                        note=atom_nb.note, meta=atom_nb.meta,
+                    ))
             else:
                 for j in indices:
                     if j == i:
@@ -243,14 +294,15 @@ class CNCounter:
         """
         struct = self.struct
         atoms = SimplePoscar.struct2atoms(struct)
-        cutoffs = [cutoff_mult * c for c in natural_cutoffs(atoms)]
-        nl = NeighborList(cutoffs, self_interaction=False, bothways=True)
+        radii = natural_cutoffs(atoms)
+        cutoffs = [cutoff_mult * radius for radius in radii]
+        nl = NeighborList(cutoffs, self_interaction=False, bothways=True, skin=0.0)
         nl.update(atoms)
 
         cndata_list: list[CNData] = []
         pair_counts = defaultdict(int)
         for i in progress(range(len(atoms)), len(atoms), desc="Calculating CN"):
-            neighbors, _ = nl.get_neighbors(i)
+            neighbors, offsets = nl.get_neighbors(i)
             if len(neighbors) == 0:
                 continue
 
@@ -258,10 +310,23 @@ class CNCounter:
             s_ct = atom_ct.symbol
             nn_map = defaultdict(list)
 
-            for j in neighbors:
+            for j, offset in zip(neighbors, offsets, strict=True):
+                delta = atoms.positions[j] + np.asarray(offset) @ atoms.cell - atoms.positions[i]
+                distance = float(np.linalg.norm(delta))
+                actual_cutoff = cutoff_mult * (radii[i] + radii[j])
+                if distance <= 1e-8:
+                    raise ValueError(f"Periodic overlap between atoms {i} and {j}")
+                if distance > actual_cutoff:
+                    continue
                 atom_nb = struct[j]
-                s_nb = atom_nb.symbol
-                nn_map[s_nb].append(atom_nb)
+                neighbor_coord = atoms.positions[j] + np.asarray(offset) @ atoms.cell
+                neighbor_atom = Atom(
+                    index=atom_nb.index, symbol=atom_nb.symbol,
+                    coord=neighbor_coord,
+                    constr=atom_nb.constr, note=atom_nb.note, meta=atom_nb.meta,
+                )
+                s_nb = neighbor_atom.symbol
+                nn_map[s_nb].append(neighbor_atom)
 
             for s_nb, nn_list in nn_map.items():
                 cndata_list.append(
@@ -599,6 +664,30 @@ class CNCounter:
         by_ase: bool = False,
         pbc: bool = False,
     ) -> Path:
+        parent = Path(outdir) if isinstance(outdir, str) else outdir
+        target = parent / f"{self.name}-cn-count"
+        if os.path.lexists(target):
+            raise FileExistsError(
+                f"Refusing to overwrite existing countcn output: {target}"
+            )
+        parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=f".{self.name}-cn-count-", dir=parent) as temporary:
+            staging = Path(temporary) / target.name
+            self._countCN2files_into(
+                staging, cutoff_mult=cutoff_mult, parallel=parallel,
+                by_ase=by_ase, pbc=pbc,
+            )
+            _rename_directory_exclusive(staging, target)
+        return target
+
+    def _countCN2files_into(
+        self,
+        outdir: Path,
+        cutoff_mult: float = 1.1,
+        parallel: int = 2,
+        by_ase: bool = False,
+        pbc: bool = False,
+    ) -> Path:
         """
         Calculate coordination number and save to files.
 
@@ -613,16 +702,8 @@ class CNCounter:
         """
         name = self.name
         poscar = self.poscar
-        # Create output directory
-        outdir = Path(outdir) if isinstance(outdir, str) else outdir
-        outdir = outdir.joinpath(f"{name}-cn-count")
-        if outdir.exists():
-            if not outdir.name.endswith("-cn-count"):
-                raise RuntimeError(
-                    f"Refusing to delete unexpected directory: {outdir}"
-                )
-            shutil.rmtree(outdir)
-        outdir.mkdir(parents=True, exist_ok=True)
+        outdir = Path(outdir)
+        outdir.mkdir(parents=True, exist_ok=False)
 
         # Read POSCAR
         self.struct = SimplePoscar.read_poscar(poscar)

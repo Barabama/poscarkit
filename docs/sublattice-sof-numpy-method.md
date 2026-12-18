@@ -1,7 +1,20 @@
 # 无序合金亚点阵归属与占位分数统计 —— 纯 NumPy 最近基点法
 
+## 快速选择
+
+立方 FCC 超胞且无显式模板 → `--method basis`；非立方晶胞、
+多组位点或需要保留 site/group 身份 → `--method template`。
+
+| 方法 | 输入 | 输出 | 适用场景 |
+|---|---|---|---|
+| `basis` | 立方 FCC POSCAR/CONTCAR；绝对标签需 `--origin`/`--basis-offset` 或 `--reference-poscar` | 相对 `cluster_0..3`，或有来源时的 `1a`/`3c` | 大规模无序/热扰动 FCC 超胞 |
+| `template` | POSCAR/CONTCAR + 带显式 `origin` 的 SiteTemplate JSON | 按 group 的计数/分数，可选目标差 | 非立方晶胞、多位点模板、需保留组身份 |
+
 > 适用：FCC 系 CoCrNi 等合金，MC/MD 弛豫超胞、DFT 弛豫结构，坐标允许在理想格点附近热涨落。
-> 脚本：`scripts/sublattice_sof.py`（推荐，干净版）· `scripts/sublattice_poc.py`（验证版）
+> 用户入口：`poscarkit sof-infer --method basis`；
+> 兼容脚本：`scripts/sublattice_sof.py`（薄封装，保留旧位置参数）。
+> 包内实现：`src/modeling/sof_basis.py`。模板法入口为
+> `poscarkit sof-infer --method template`（实现见 `src/modeling/sof_infer.py`）。
 > 依赖：仅 NumPy（无需 scipy、spglib、pymatgen）。
 
 ---
@@ -20,8 +33,8 @@
 > `--origin`/`--basis-offset`（观测到的 1a 原点，折叠单胞分数坐标）或
 > `--reference-poscar`（同原子顺序的未平移参考结构）才输出绝对 `1a`/`3c`；
 > 两者都没有时只输出相对 `cluster_0..cluster_3` 并给出 `UserWarning`，
-> `--require-origin` 则直接报错退出（退出码 2）。旧版“自动原点即绝对标签”的行为
-> 仅保留在 `--allow-ambiguous-labels` 下，且明确标注为相对标签。
+> `--require-origin` 则直接报错退出。旧脚本的 `--allow-ambiguous-labels` 仍可传入，
+> 但没有原点来源时也只能输出相对标签。
 
 - 对 108,000 原子（30×30×30）实测约 **1.3–2.3 s**，内存 < 1 GB；
 - 判定边界 ≈ **1.26 Å**（角位–面心距离的一半），实测 973 K 热位移 max ≈ 0.24 Å，
@@ -35,7 +48,7 @@
 
 输入：
 
-- FCC 合金超胞 POSCAR（如 `temp_md/Random-973K.vasp`），
+- FCC 合金超胞 POSCAR（如 MC/MD 快照 `Random-973K.vasp`），
   Ni/Co/Cr 约各 1/3，30×30×30 超胞 = 108,000 原子；
 - 理想 FCC 单胞的 4 个基点位（分数坐标）：
 
@@ -145,26 +158,22 @@ def find_origin(r, U, n_sites=4, radius=0.7):
 
 ```python
 BASIS_FCC = [[0,0,0],[0,.5,.5],[.5,0,.5],[.5,.5,0]]
-basis = (centers[0] + BASIS_FCC) % 1.0    # centers[0] = 角位(1a)，其余 3 个为面心
+basis = (origin + BASIS_FCC) % 1.0
 ```
 
-以检测到的**角位簇中心为原点**，偏移出完整的 4 基点位。这样 `basis[0]` 恒为
-1a 角位，`basis[1..3]` 恒为 3c 面心 —— **归属与盒子原点位置无关**。
+仅显式原点或有原子对应关系的标准参考结构可以确定角位。否则取首簇中心为相对锚点。
 
 ### 4.6 最小镜像距离归属亚点阵
 
 ```python
-shifts = meshgrid([-1,0,1]×3)                    # 27 个周期镜像
-d = r[None,None,:,:] - basis[:,None,None,:] - shifts[None,:,None,:]   # (4,27,N,3)
-dist2 = ((d @ U)**2).sum(-1).min(axis=1)         # 每个原子到 4 基点位的最小镜像距离²
-subl  = dist2.argmin(axis=0)                     # 0 → 1a；1,2,3 → 3c
-mind  = dist2.min(axis=0)**0.5                   # 到理想格点的位移(Å)
+positions = (frac % 1) * shape - origin
+distances = np.column_stack([_minimage_dist(positions - site, U) for site in BASIS_FCC])
+subl = distances.argmin(axis=1)
+cells = np.rint(positions - BASIS_FCC[subl]).astype(int) % shape
 ```
 
-- **最小镜像约定**：对每个基点位取 27 个周期镜像中最近者，正确处理跨边界原子；
-- **Voronoi 归属**：取 4 个距离中的最小值对应的基点位，即把单胞划分为
-  4 个基点位各自的沃罗诺伊单元，原子落进哪个单元就属哪个亚点阵；
-- `mind` 即该原子的**热位移/弛豫偏离量**，用于健康检查（§9）。
+- 立方晶胞按轴取最近周期镜像。默认拒绝最近距离大于 0.35 Å 或前两名距离差不超过 0.01 Å 的归属。
+- 按 `(cell_x, cell_y, cell_z, subl)` 行主序生成 `site_id`。每个编号必须恰好出现一次，重复占位与空位即使不改变组计数也会报错。
 
 ### 4.7 占位分数统计
 
@@ -239,9 +248,7 @@ boundary ≈ 3.557 / 2.828 ≈ 1.26 Å
 | 108,000 | 30³ | ~1.3–2.3 s | < 1 GB |
 | ~1,000,000 | ~63³ | 约 15–25 s | ~2.6 GB |
 
-内存瓶颈是 §4.6 的广播张量 `d`（约 2592·N 字节）；对 > 50 万原子可改用
-`scipy.spatial.cKDTree` 替代 27 镜像广播，内存与耗时进一步下降
-（当前脚本刻意保持无 scipy 依赖）。
+当前实现只需 N×4 距离表和线性大小的周期位点计数表。
 
 ### 6.4 化学无序与有序
 
@@ -273,26 +280,31 @@ boundary ≈ 3.557 / 2.828 ≈ 1.26 Å
 | L1₂ | 1a / 3c | 同 FCC | 4 |
 | L1₀ | 1a / 1c / 2e | 四方 | 4 |
 
-注意：HCP/四方等**非立方**晶胞的 `per_cell·s³ = N` 关系不成立，需显式提供
-超胞形状与单胞晶格；HCP 六角单胞还需正确处理 ab 面六角平移（圆均值方法
-天然兼容周期折叠，但 `supercell_shape` 需改写）。
+注意：HCP/四方等**非立方**晶胞的 `per_cell·s³ = N` 关系不成立。当前
+`poscarkit sof-infer --method basis` **只接受立方 FCC 超胞**，遇到非立方晶胞会
+以退出码 1 报错并提示改用 `--method template`；模板法用显式 SiteTemplate 处理
+任意晶胞与位点映射。若要扩展基点法到 HCP，需要改写 `supercell_shape` 并处理
+ab 面六角平移（圆均值方法本身兼容周期折叠）。
 
 ---
 
 ## 7. 性能基准
 
-实测环境：`.conda` 便携环境，Python 3.12.11，NumPy 2.3.5，单核。
+实测环境：项目隔离 `.venv`，Python 3.12.11，NumPy 2.3.5，单核。
 
 ```
 Random-973K.vasp: 108,000 atoms, 30x30x30, elapsed 2.28 s
 ```
 
-耗时分布（估）：§4.6 的 27 镜像广播 ~占大头；§4.4 的 k-means 仅 5 轮、
-簇少，占比小。整体为一次 `O(N)` 向量化操作，无逐原子循环。
+以上为旧实现的历史数据。当前格点归属与一一占据检查的时间、空间复杂度均为 `O(N)`。
 
 ---
 
-## 8. 验证与鲁棒性测试（`sublattice_poc.py`）
+## 8. 验证与鲁棒性测试
+
+自动化测试见 `tests/test_sublattice_sof.py` 与 `tests/modeling/test_sof_infer.py`；
+`scripts/sublattice_poc.py` 仅保留为早期手工验证脚本，不参与打包，也不是
+`src` 的运行依赖。
 
 1. **理想结构校验**：构造完美 FCC 超胞，归属错误率 = 0；
 2. **鲁棒性扫描**：对理想坐标叠加高斯扰动
@@ -306,11 +318,18 @@ Random-973K.vasp: 108,000 atoms, 30x30x30, elapsed 2.28 s
 ## 9. 使用方式与健康检查
 
 ```bash
-python scripts/sublattice_sof.py target.vasp --origin 0.125 0.000 0.000   # 绝对 1a/3c
-python scripts/sublattice_sof.py target.vasp --reference-poscar ideal.vasp
-python scripts/sublattice_sof.py target.vasp --require-origin              # 无来源即报错
-python scripts/sublattice_sof.py target.vasp                               # 仅相对 cluster 标签
+poscarkit sof-infer --method basis --input target.vasp --origin 0.125 0.000 0.000   # 绝对 1a/3c
+poscarkit sof-infer --method basis --input target.vasp --reference-poscar ideal.vasp
+poscarkit sof-infer --method basis --input target.vasp --require-origin             # 无来源即报错
+poscarkit sof-infer --method basis --input target.vasp                              # 仅相对 cluster 标签
+
+# 兼容旧脚本（位置参数写法仍可用）：
+python scripts/sublattice_sof.py target.vasp --origin 0.125 0.000 0.000
 ```
+
+两种方法不会互相静默回退：`--method basis` 拒绝 `--template`/`--target`，
+`--method template` 拒绝 `--origin`/`--basis-offset`/`--reference-poscar`。
+模板法必须由 SiteTemplate 自带显式 `origin` 与 site/group 映射。
 
 `--reference-poscar` 必须是**同一原子顺序**的未平移结构（例如建模输出的理想超胞）。
 它对每个原子做配对残差校验：原子数不符、顺序错位或参考结构本身已被平移时都会报错，

@@ -43,7 +43,7 @@ POSCARKIT面向从事第一性原理计算的科研人员，解决高熵合金�
 
 热力学分析模块内置CALPHAD热力学数据库格式解析器，可读取TDB文件提取端元Gibbs自由能参数并展开被引用的温度函数表达式。结合导入的占位分数数据，计算各温度下实际固溶体的构型熵和Gibbs自由能，同时给出完全随机混合假设下的参考值作为对比。计算结果以双面板曲线图和CSV表格两种形式输出。
 
-命令行模式覆盖全部功能，提供建模、配位数统计、切片、切片到配位数、超胞生成、文件比较、文件合并、文件分离、导入建模、热力学分析和表面Slab生成共十一个功能子命令，以及一个帮助子命令。每个子命令接受完整的参数集，可嵌入Shell脚本或作业调度系统实现批量处理。图形界面配置的参数可以保存为TOML配置文件，命令行模式下直接引用，保持参数体系一致。
+命令行模式覆盖全部功能，提供建模、配位数统计、切片、切片到配位数、表面Slab生成、超胞生成、文件比较、文件合并、文件分离、导入建模、热力学分析、SOF反推（`sof-infer`）和短程有序分析（`sro`）共十三个功能子命令，以及一个帮助子命令（合计14个）。每个子命令接受完整的参数集，可嵌入Shell脚本或作业调度系统实现批量处理。图形界面配置的参数可以保存为TOML配置文件，命令行模式下直接引用，保持参数体系一致。
 
 ---
 
@@ -194,7 +194,7 @@ POSCARKIT面向从事第一性原理计算的科研人员，解决高熵合金�
 
 当程序启动时检测到命令行参数，进入命令行操作模式。命令行提供以下子命令，每个子命令的参数与图形界面对应功能一致：
 
-`modeling` 从配置文件读取结构原型和SOF参数，生成超胞并执行原子分配。`countcn` 对POSCAR文件统计配位数并输出分析结果。`slice` 按指定米勒指数切分层结构。`slice-to-countcn` 先切片再逐层统计配位数。`supercell` 从POSCAR原胞直接扩胞。`compare` 比对两份POSCAR文件的差异。`merge` 合并两份POSCAR文件。`separate` 按亚晶格分组分离文件。`import-to-model` 从CSV或XLSX文件导入SOF数据并执行建模。`thermo` 读取SOF数据和TDB文件计算热力学量。`surface` 从体相POSCAR生成表面Slab。`help` 打印各子命令的参数说明。
+`modeling` 从配置文件读取结构原型和SOF参数，生成超胞并执行原子分配。`countcn` 对POSCAR文件统计配位数并输出分析结果。`slice` 按指定米勒指数切分层结构。`slice-to-countcn` 先切片再逐层统计配位数。`supercell` 从POSCAR原胞直接扩胞。`compare` 比对两份POSCAR文件的差异。`merge` 合并两份POSCAR文件。`separate` 按亚晶格分组分离文件。`import-to-model` 从CSV或XLSX文件导入SOF数据并执行建模。`thermo` 读取SOF数据和TDB文件计算热力学量。`surface` 从体相POSCAR生成表面Slab。`sof-infer --method basis|template` 从结构反推各亚晶格占位分数：`basis` 适用于立方FCC超胞，绝对`1a`/`3c`标签需显式`--origin`/`--basis-offset`或`--reference-poscar`，否则只给相对`cluster_0..3`并告警；`template` 需提供带显式`origin`和site/group映射的模板JSON，适用于非立方晶胞和多组位点。两种方法不互相回退。`sro` 计算周期结构的Warren–Cowley短程有序参数，`--nneigh` 为从0开始的累计有向邻居数，输出JSON和CSV。`help` 打印各子命令的参数说明。
 
 通过 `python main.py <子命令>` 调用，或编译为独立可执行文件后直接运行。
 

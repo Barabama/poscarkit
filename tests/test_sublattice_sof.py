@@ -10,7 +10,10 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.sublattice_sof import BASIS_FCC, assign_sublattice, read_poscar
+from src.modeling.sof_basis import BASIS_FCC, assign_sublattice, infer_basis_report, read_poscar
+
+
+LEGACY_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sublattice_sof.py"
 
 
 class TestSublatticeSOF(unittest.TestCase):
@@ -55,6 +58,48 @@ class TestSublatticeSOF(unittest.TestCase):
 
         np.testing.assert_array_equal(subl, self.expected)
         np.testing.assert_allclose(mind, 0.0, atol=1e-12)
+
+    def test_periodic_site_occupancy_and_antisite_fractions(self):
+        cells = np.indices((2, 2, 2)).reshape(3, -1).T
+        frac = ((cells[:, None] + BASIS_FCC) / 2).reshape(-1, 3)
+        lattice = np.eye(3) * 8
+        labels = np.tile(["Au", "Cu", "Cu", "Cu"], 8)
+        for position, reason in ((frac[4] + 1, "duplicate"), (frac[1], "duplicate"),
+                                 ([0.06, 0, 0], "exceeds"), (frac[1] / 2, "ambiguous")):
+            broken = frac.copy()
+            broken[0] = position
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                infer_basis_report(labels, lattice, broken, 2, origin=[0, 0, 0])
+        labels[[0, 1]] = labels[[1, 0]]
+        shift = np.array([0.98, 0.6, 0.2])
+        frac[0, 0] += 0.02
+        report = infer_basis_report(labels[::-1], lattice, (frac[::-1] + shift / 2) % 1, 2, origin=shift)
+        self.assertEqual(report["origin"], shift.tolist())
+        self.assertEqual(report["groups"]["1a"]["fractions"]["Au"], 7 / 8)
+        self.assertEqual(report["groups"]["3c"]["fractions"]["Au"], 1 / 24)
+        self.assertEqual(len({row["site_id"] for row in report["atom_mapping"]}), 32)
+
+    def test_shared_coordinate_block(self):
+        from src.modeling.sof_infer import read_poscar_struct
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "POSCAR"
+            for scale, mode, coord in (("2", "C", "1"), ("-64", "Direct", ".5"),
+                                       ("2 2 2", "K", "1")):
+                text = f"\n{scale}\n2 0 0\n0 2 0\n0 0 2\nNi\n1\nSelective Dynamics\n{mode}\n{coord} 0 0 F T F\n"
+                path.write_text(text, encoding="utf-8")
+                _, lattice, cart, frac = read_poscar(path)
+                struct = read_poscar_struct(path)
+                np.testing.assert_allclose(lattice, np.eye(3) * 4)
+                np.testing.assert_allclose(cart, [[2, 0, 0]])
+                np.testing.assert_allclose(frac, [[0.5, 0, 0]])
+                np.testing.assert_allclose(struct[0].coord @ struct.cell, cart[0])
+                self.assertEqual(struct[0].constr, ["F", "T", "F"])
+            for invalid in (text + "0 0 0 T T T\n", text.replace("Ni\n1", "Ni\n2"),
+                            text.replace("Ni", "Ni Cu"), text.replace("F T F", "F T")):
+                path.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_poscar_struct(path)
 
     def test_shifted_structure_requires_origin_in_strict_mode(self):
         shift = np.array([0.125, 0.25, 0.375])
@@ -135,9 +180,11 @@ class TestSublatticeSOF(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "malformed POSCAR"):
                 read_poscar(broken)
 
+            if not LEGACY_SCRIPT.exists():
+                self.skipTest("development-only scripts/ directory is not present")
             result = subprocess.run(
-                [sys.executable, "scripts/sublattice_sof.py", str(broken)],
-                cwd=Path(__file__).resolve().parents[1],
+                [sys.executable, str(LEGACY_SCRIPT), str(broken)],
+                cwd=LEGACY_SCRIPT.parents[1],
                 capture_output=True,
                 text=True,
                 timeout=60,

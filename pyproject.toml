@@ -1,6 +1,6 @@
 [project]
 name = "poscarkit"
-version = "0.10.8"
+version = "0.11.0"
 description = "A tool for modeling structure POSCAR files, based on Sublattice Occupying Fractions (SOFs)."
 authors = [
     { name="Gao Min-Liang", email="barabama@qq.com" },
@@ -43,6 +43,10 @@ poscarkit = "src.cli.poscarkit:main"
 
 [project.optional-dependencies]
 infer = []  # Compatibility alias. POSCAR I/O now ships with the base install.
+sro-ovito = [
+    "ovito>=3.10",
+    "WarrenCowleyParameters>=1.0",
+]  # Optional external cross-check only; poscarkit sro does not import OVITO.
 dev = [
     "pytest>=7.4",
     "Pillow>=10.0",

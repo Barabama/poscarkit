@@ -144,6 +144,15 @@ def calculate_sro(
             "shell_geometry_source": shell_geometry_source,
             "cumulative_neighbor_boundaries": list(boundaries), "warnings": [str(exc)],
         }
+    for center, edges in enumerate(neighbor_lists):
+        neighbor, _, distance = edges[0]
+        if center != neighbor and distance <= 1e-8:
+            return {
+                "schema": "poscarkit.sro/v1", "status": "overlapping_atoms",
+                "shell_geometry_source": shell_geometry_source,
+                "cumulative_neighbor_boundaries": list(boundaries),
+                "warnings": [f"Atoms {center} and {neighbor} overlap under periodic boundaries"],
+            }
     widths = [right - left for left, right in zip(boundaries, boundaries[1:])]
     shell_distances: list[list[float]] = [[] for _ in widths]
     pair_counts: dict[int, Counter[tuple[str, str]]] = defaultdict(Counter)

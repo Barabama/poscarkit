@@ -119,6 +119,7 @@ jobs:
       - name: Build package
         run: |
           python -m build
+          python scripts/check_distributions.py dist
 
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4

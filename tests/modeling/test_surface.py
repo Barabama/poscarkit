@@ -1,4 +1,5 @@
 import unittest
+import os
 import tempfile
 from pathlib import Path
 
@@ -468,6 +469,17 @@ class TestRelaxedHEA(unittest.TestCase):
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp())
+        if os.environ.get("POSCARKIT_SYNTHETIC_ONLY") == "1":
+            self.contcar = self.temp_dir / "synthetic.vasp"
+            cell = np.array([[9., .1, 0.], [.2, 9., .1], [0., .2, 9.]])
+            positions = np.array([(np.array(key) + offset) / 3
+                                  for key in np.ndindex(3, 3, 3) for offset in (0., .5)])
+            positions += np.random.default_rng(123).uniform(-.015, .015, positions.shape)
+            symbols = ["Al", "Nb", "Ni", "Ti", "V", "W"] * 9
+            atoms = [Atom(index, symbols[index], coord) for index, coord in enumerate(positions)]
+            SimplePoscar.write_poscar(self.contcar, Struct(cell, atom_list=atoms), "Synthetic skew BCC")
+        else:
+            self.contcar = Path(__file__).parent.parent / "data" / "hea_6elem_CONTCAR.vasp"
 
     def tearDown(self):
         import shutil
@@ -480,7 +492,7 @@ class TestRelaxedHEA(unittest.TestCase):
         a VASP-relaxed structure where atoms have moved from their ideal
         crystallographic positions and the cell is non-orthogonal.
         """
-        contcar_path = Path(__file__).parent.parent / "data" / "hea_6elem_CONTCAR.vasp"
+        contcar_path = self.contcar
         if not contcar_path.exists():
             self.skipTest(f"Test CONTCAR not found: {contcar_path}")
 
@@ -515,7 +527,7 @@ class TestRelaxedHEA(unittest.TestCase):
 
     def test_relaxed_hea_fcc111_transform(self):
         """Relaxed BCC HEA transformed to (111) orientation produces valid slabs."""
-        contcar_path = Path(__file__).parent.parent / "data" / "hea_6elem_CONTCAR.vasp"
+        contcar_path = self.contcar
         if not contcar_path.exists():
             self.skipTest(f"Test CONTCAR not found: {contcar_path}")
 

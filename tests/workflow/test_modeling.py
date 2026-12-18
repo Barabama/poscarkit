@@ -1,6 +1,7 @@
 """The modeling CLI must deliver usable structures, not just a supercell template."""
 
 import csv
+import hashlib
 from collections import Counter
 from itertools import combinations_with_replacement
 from math import sqrt
@@ -75,6 +76,75 @@ def test_shuffle_fills_rounded_sites_and_repeats_coordinate_occupancy(tmp_path, 
 
     assert runs[0] == runs[1], "A shuffle seed must reproduce species at each site"
     assert any(occupancy != runs[0][17] for occupancy in runs[0].values()), "All seeds gave the same layout"
+
+
+@pytest.mark.parametrize("engine", ["shuffle", "v1"])
+def test_same_prototype_symbol_uses_geometric_site_capacity(tmp_path, cli, read_l12, engine):
+    config = tmp_path / f"same-{engine}.toml"
+    config.write_text(
+        """[FCC]
+cell = [3.8, 3.8, 3.8]
+1a.atoms = ["Ni", [[0, 0, 0]]]
+3c.atoms = ["Ni", [[0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]]
+
+[FCC.1a.sofs]
+Al = 0.5
+Ni = 0.5
+
+[FCC.3c.sofs]
+Ni = 1.0
+""",
+        encoding="utf-8",
+    )
+    arguments = ["modeling", "--config", config, "--phase", "fcc", "--name", engine,
+                 "--outdir", engine, "--factors", 2, 2, 2]
+    if engine == "v1":
+        arguments.extend(["--enable-sqs", "--sqs-engine", "v1", "--iterations", 1000])
+    else:
+        arguments.extend(["--seeds", 7])
+    result = cli(*arguments)
+    assert result.returncode == 0, result.stderr
+    output = tmp_path / engine / engine
+    path = output / f"{engine}-{ 'shuffle1' if engine == 'shuffle' else 'sqsgen1'}.vasp"
+    structure, geometry = read_l12(path, 3.8)
+    assert Counter(structure[i].species_string for i in geometry["1a"].values()) == Counter(Al=4, Ni=4)
+    assert Counter(structure[i].species_string for i in geometry["3c"].values()) == Counter(Ni=24)
+
+
+@pytest.mark.parametrize("engine,filename", [
+    ("shuffle", "legacy-shuffle1.vasp"),
+    ("v1", "legacy-sqsgen1.vasp"),
+])
+def test_legacy_modeling_refuses_existing_output_tree(tmp_path, model, engine, filename):
+    outdir = tmp_path / f"protected-{engine}"
+    target = outdir / "legacy"
+    target.mkdir(parents=True)
+    sentinel = target / filename
+    sentinel.write_bytes(b"keep legacy structure\n")
+    sentinel_hash = hashlib.sha256(sentinel.read_bytes()).hexdigest()
+    arguments = ["--name", "legacy", "--outdir", outdir, "--factors", 2, 2, 2]
+    if engine == "v1":
+        arguments.extend(["--enable-sqs", "--sqs-engine", "v1", "--iterations", 1000])
+
+    result = model("Al = 0.5\nNi = 0.5", *arguments)
+
+    assert result.returncode == 1
+    assert "Refusing to overwrite existing modeling output directory" in result.stderr
+    assert str(target) in result.stderr
+    assert hashlib.sha256(sentinel.read_bytes()).hexdigest() == sentinel_hash
+    assert sorted(path.name for path in target.iterdir()) == [filename]
+
+
+def test_v1_rejects_seed_because_backend_has_no_seed_control(tmp_path, model):
+    result = model(
+        "Al = 0.5\nNi = 0.5", "--outdir", "seeded-v1", "--enable-sqs",
+        "--sqs-engine", "v1", "--iterations", 1000, "--seeds", 7,
+    )
+
+    assert result.returncode == 1
+    assert "sqsgenerator, which exposes no seed control" in result.stderr
+    assert "remove --seeds" in result.stderr
+    assert not (tmp_path / "seeded-v1" / "l12").exists()
 
 
 def _pair_error(structure, indices, nearest):
