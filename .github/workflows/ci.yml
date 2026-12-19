@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+        python-version:
+          - "3.11"
+          - "3.12"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Check installed dependencies
+        run: python -m pip check
+
+      - name: Run the full test suite
+        run: python -m pytest
+
+      - name: Smoke test the CLI
+        run: |
+          poscarkit --version
+          poscarkit help
+
+  build:
+    name: Build and inspect distributions
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build
+
+      - name: Build wheel and source distribution
+        run: python -m build --outdir dist
+
+      - name: Check distribution contents
+        run: |
+          python scripts/check_distributions.py dist
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          forbidden = ("ref_sof_data/", "examples/", "tests/", "scripts/", "docs/")
+          for archive in Path("dist").iterdir():
+              if archive.suffix == ".whl":
+                  with zipfile.ZipFile(archive) as package:
+                      names = package.namelist()
+              elif archive.name.endswith(".tar.gz"):
+                  with tarfile.open(archive) as package:
+                      names = [name.partition("/")[2] for name in package.getnames()]
+              else:
+                  continue
+              unexpected = sorted(
+                  name for name in names
+                  if any(name == prefix.rstrip("/") or name.startswith(prefix) for prefix in forbidden)
+              )
+              if unexpected:
+                  raise SystemExit(f"{archive.name} contains excluded files: {unexpected}")
+          PY
+
+      - name: Install the wheel into a clean virtual environment
+        shell: bash
+        run: |
+          python -m venv verify-venv
+          verify-venv/bin/python -m pip install dist/*.whl
+          verify-venv/bin/python -c "import src.cli.poscarkit, src.modeling.sro, src.workflow.modeling"
+          verify-venv/bin/poscarkit --version
+          verify-venv/bin/poscarkit help
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: poscarkit-distributions
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
