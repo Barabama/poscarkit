@@ -3,8 +3,8 @@
 ## Pull requests and `main`
 
 `.github/workflows/ci.yml` runs for pull requests targeting `main` and for pushes
-to `main`. It tests Python 3.11 and 3.12 on Ubuntu and Windows, installs
-`.[dev]`, runs `python -m pytest`, checks dependencies with `pip check`, and
+to `main`. It tests Python 3.11 and 3.12 on Ubuntu and Python 3.12 on Windows,
+installs `.[dev]`, runs `python -m pytest`, checks dependencies with `pip check`, and
 smoke-tests `poscarkit --version` and `poscarkit help`. The build job creates a
 wheel and source distribution, checks their contents, installs the wheel in a
 clean virtual environment, and uploads the distributions as a short-lived
