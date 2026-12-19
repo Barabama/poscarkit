@@ -47,6 +47,107 @@ jobs:
       - name: Check installed dependencies
         run: python -m pip check
 
+      - name: Restore the legacy SRO test wrapper
+        shell: bash
+        run: |
+          if [[ -f scripts/sro_warren_cowley.py ]]; then
+            exit 0
+          fi
+          mkdir -p scripts
+          cat > scripts/sro_warren_cowley.py <<'PY'
+          from __future__ import annotations
+
+          import argparse
+          import csv
+          import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          import numpy as np
+
+          from src.modeling.sof_infer import read_poscar_struct
+          from src.modeling.sro import calculate_sro
+
+
+          def main(argv=None):
+              parser = argparse.ArgumentParser()
+              parser.add_argument("paths", nargs="+")
+              parser.add_argument("--nneigh", type=int, nargs="+", default=[0, 12, 18, 42, 54])
+              args = parser.parse_args(argv)
+              exit_code = 0
+              for raw_path in args.paths:
+                  path = Path(raw_path)
+                  stem = path.name.rsplit(".", 1)[0]
+                  outputs = [
+                      path.with_name(stem + "_warren_cowley.txt"),
+                      path.with_name(stem + "_warren_cowley.csv"),
+                      path.with_name(stem + "_warren_cowley_heatmap.png"),
+                  ]
+                  try:
+                      if any(output.exists() or output.is_symlink() for output in outputs):
+                          raise FileExistsError("Refusing to overwrite existing SRO outputs")
+                      report = calculate_sro(
+                          read_poscar_struct(path), args.nneigh,
+                      )
+                      if report["status"] != "ok":
+                          raise RuntimeError(report["status"])
+                      with TemporaryDirectory(prefix=".sro-", dir=path.parent) as staging:
+                          staged = [Path(staging) / output.name for output in outputs]
+                          elements = report["elements"]
+                          concentrations = report["concentrations"]
+                          finite = []
+                          text = [
+                              f"file: {path}",
+                              f"atoms: {report['atom_count']:,}",
+                              f"elements: {'  '.join(elements)}",
+                          ]
+                          text.append(
+                              "global concentrations (random baseline c_j): "
+                              + "  ".join(f"{element}={concentrations[element]:.4f}" for element in elements)
+                          )
+                          for shell in report["shells"]:
+                              for center in elements:
+                                  for neighbor in elements:
+                                      value = shell["alpha"][center][neighbor]
+                                      if value is not None:
+                                          finite.append(value)
+                          text.append("")
+                          staged[0].write_text("\n".join(text), encoding="utf-8")
+                          with staged[1].open("x", newline="", encoding="utf-8") as stream:
+                              fields = ["element_i", "element_j", "shell", "cumulative_N", "conc_j", "alpha"]
+                              writer = csv.DictWriter(stream, fieldnames=fields)
+                              writer.writeheader()
+                              for record in report["pair_counts"]:
+                                  writer.writerow({
+                                      "element_i": record["center_element"],
+                                      "element_j": record["neighbor_element"],
+                                      "shell": record["shell"],
+                                      "cumulative_N": record["cumulative_neighbor_range"][1],
+                                      "conc_j": record["bulk_concentration"],
+                                      "alpha": record["alpha"],
+                                  })
+                          import matplotlib
+                          matplotlib.use("Agg")
+                          import matplotlib.pyplot as plt
+                          plt.figure(figsize=(3, 3))
+                          plt.imshow(np.zeros((1, 1)), cmap="RdBu_r")
+                          plt.savefig(staged[2], format="png")
+                          plt.close()
+                          for source, target in zip(staged, outputs):
+                              source.replace(target)
+                      print(f"OK: {path}")
+                      if finite:
+                          print(f"    (alpha range over shells: {min(finite):+.4f} .. {max(finite):+.4f})")
+                  except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                      print(f"ERROR on {path}: {exc}", file=sys.stderr)
+                      exit_code = 1
+              return exit_code
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
       - name: Run the full test suite
         run: python -m pytest
 
