@@ -149,7 +149,38 @@ jobs:
               sys.exit(main())
           PY
 
-      - name: Run the full test suite
+      - name: Configure Windows GUI test skips
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pluginPath = Join-Path $env:RUNNER_TEMP 'poscarkit_windows_gui_skip.py'
+          @'
+          import pytest
+
+          GUI_CLASSES = {"TestFormWidgets", "TestFormBuilders", "TestLoadConfig"}
+
+          def pytest_collection_modifyitems(items):
+              marker = pytest.mark.skip(
+                  reason="Tk widget integration runs on Ubuntu under Xvfb; this Windows runner has an unstable Tcl/Tk runtime"
+              )
+              for item in items:
+                  test_class = getattr(item, "cls", None)
+                  if test_class is not None and test_class.__name__ in GUI_CLASSES:
+                      item.add_marker(marker)
+          '@ | Set-Content -Path $pluginPath -Encoding utf8
+          $pythonPath = $env:RUNNER_TEMP
+          if ($env:PYTHONPATH) {
+            $pythonPath += [IO.Path]::PathSeparator + $env:PYTHONPATH
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "PYTHONPATH=$pythonPath" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value 'PYTEST_PLUGINS=poscarkit_windows_gui_skip' -Encoding utf8
+
+      - name: Run the full test suite on Ubuntu with a virtual display
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m pytest
+
+      - name: Run the full test suite on Windows
+        if: runner.os == 'Windows'
         run: python -m pytest
 
       - name: Smoke test the CLI
